@@ -72,51 +72,51 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 
 	nonceStr := r.FormValue("nonce")
 	if nonceStr == "" {
-		e.logger.Info("nonce is empty")
-		return respondFailure(w, r, &c.Config, "nonce is empty", false, http.StatusBadRequest, ".")
+		e.logger.Info("nonce is empty", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "nonce_empty"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "nonce is empty", "nonce_empty", false, http.StatusBadRequest, ".")
 	}
 	nonce64, err := strconv.ParseUint(nonceStr, 10, 32)
 	if err != nil {
-		e.logger.Debug("nonce is not an integer", zap.Error(err))
-		return respondFailure(w, r, &c.Config, "nonce is not an integer", false, http.StatusBadRequest, ".")
+		logDebug(e.logger, r, &c.Config, "nonce is not an integer", zap.String("action", "fail"), zap.String("reason", "nonce_invalid"), zap.Int("status", http.StatusBadRequest), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "nonce is not an integer", "nonce_invalid", false, http.StatusBadRequest, ".")
 	}
 	nonce := uint32(nonce64)
 	if !c.InsertUsedNonce(nonce) {
-		e.logger.Info("nonce already used")
-		return respondFailure(w, r, &c.Config, "nonce already used", false, http.StatusBadRequest, ".")
+		e.logger.Info("nonce already used", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "nonce_already_used"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "nonce already used", "nonce_already_used", false, http.StatusBadRequest, ".")
 	}
 
 	tsStr := r.FormValue("ts")
 	if tsStr == "" {
-		e.logger.Info("ts is empty")
-		return respondFailure(w, r, &c.Config, "ts is empty", false, http.StatusBadRequest, ".")
+		e.logger.Info("ts is empty", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "ts_empty"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "ts is empty", "ts_empty", false, http.StatusBadRequest, ".")
 	}
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
-		e.logger.Debug("ts is not a integer", zap.Error(err))
-		return respondFailure(w, r, &c.Config, "ts is not a integer", false, http.StatusBadRequest, ".")
+		logDebug(e.logger, r, &c.Config, "ts is not a integer", zap.String("action", "fail"), zap.String("reason", "ts_invalid"), zap.Int("status", http.StatusBadRequest), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "ts is not a integer", "ts_invalid", false, http.StatusBadRequest, ".")
 	}
 	now := time.Now().Unix()
 	if ts < now-int64(core.NonceTTL) || ts > now {
-		e.logger.Info("invalid ts", zap.Int64("ts", ts), zap.Int64("now", now))
-		return respondFailure(w, r, &c.Config, "invalid ts", false, http.StatusBadRequest, ".")
+		e.logger.Info("invalid ts", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "ts_out_of_range"), zap.Int("status", http.StatusBadRequest), zap.Int64("ts", ts), zap.Int64("now", now))...)
+		return respondFailure(w, r, &c.Config, "invalid ts", "ts_out_of_range", false, http.StatusBadRequest, ".")
 	}
 
 	signature := r.FormValue("signature")
 	if signature == "" {
-		e.logger.Info("signature is empty")
-		return respondFailure(w, r, &c.Config, "signature is empty", false, http.StatusBadRequest, ".")
+		e.logger.Info("signature is empty", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "signature_empty"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "signature is empty", "signature_empty", false, http.StatusBadRequest, ".")
 	}
 
 	solutionStr := r.FormValue("solution")
 	if solutionStr == "" {
-		e.logger.Info("solution is empty")
-		return respondFailure(w, r, &c.Config, "solution is empty", false, http.StatusBadRequest, ".")
+		e.logger.Info("solution is empty", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "solution_empty"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "solution is empty", "solution_empty", false, http.StatusBadRequest, ".")
 	}
 	solution, err := strconv.ParseUint(solutionStr, 10, 64)
 	if err != nil {
-		e.logger.Debug("solution is not a integer", zap.Error(err))
-		return respondFailure(w, r, &c.Config, "solution is not a integer", false, http.StatusBadRequest, ".")
+		logDebug(e.logger, r, &c.Config, "solution is not a integer", zap.String("action", "fail"), zap.String("reason", "solution_invalid"), zap.Int("status", http.StatusBadRequest), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "solution is not a integer", "solution_invalid", false, http.StatusBadRequest, ".")
 	}
 
 	response := r.FormValue("response")
@@ -124,38 +124,38 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 
 	challenge, err := challengeFor(r, c)
 	if err != nil {
-		e.logger.Error("failed to calculate challenge", zap.Error(err))
+		e.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
 	expectedSignature := calcSignature(challenge, nonce, ts, c)
 	if signature != expectedSignature {
-		e.logger.Debug("signature mismatch", zap.String("expected", expectedSignature), zap.String("actual", signature))
-		return respondFailure(w, r, &c.Config, "signature mismatch", false, http.StatusForbidden, ".")
+		logDebug(e.logger, r, &c.Config, "signature mismatch", zap.String("action", "fail"), zap.String("reason", "signature_mismatch"), zap.Int("status", http.StatusForbidden), zap.String("expected", expectedSignature), zap.String("actual", signature))
+		return respondFailure(w, r, &c.Config, "signature mismatch", "signature_mismatch", false, http.StatusForbidden, ".")
 	}
 
 	saltStr, err := blake3sum(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature))
 	if err != nil {
-		e.logger.Error("failed to calculate salt", zap.Error(err))
+		e.logger.Error("failed to calculate salt", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
 	answer, err := blake3Prf(saltStr, solution)
 	if err != nil {
-		e.logger.Error("failed to calculate answer", zap.Error(err))
+		e.logger.Error("failed to calculate answer", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
 	if !checkAnswer(response, c.Difficulty) {
 		clearCookie(w, c.CookieName)
-		e.logger.Error("wrong response", zap.String("response", response), zap.Int("difficulty", c.Difficulty))
-		return respondFailure(w, r, &c.Config, "wrong response", false, http.StatusForbidden, ".")
+		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", c.Difficulty))...)
+		return respondFailure(w, r, &c.Config, "wrong response", "wrong_response", false, http.StatusForbidden, ".")
 	}
 
 	if subtle.ConstantTimeCompare([]byte(answer), []byte(response)) != 1 {
 		clearCookie(w, c.CookieName)
-		e.logger.Error("response mismatch", zap.String("expected", answer), zap.String("actual", response))
-		return respondFailure(w, r, &c.Config, "response mismatch", false, http.StatusForbidden, ".")
+		e.logger.Error("response mismatch", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "response_mismatch"), zap.Int("status", http.StatusForbidden), zap.String("expected", answer), zap.String("actual", response))...)
+		return respondFailure(w, r, &c.Config, "response mismatch", "response_mismatch", false, http.StatusForbidden, ".")
 	}
 
 	// Now we know the user passed the challenge, we issue an approval and sign the result.
@@ -170,7 +170,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	})
 	tokenStr, err := token.SignedString(c.GetPrivateKey())
 	if err != nil {
-		e.logger.Error("failed to sign token", zap.Error(err))
+		e.logger.Error("failed to sign token", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
@@ -183,7 +183,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	e.logger.Debug("user passed the challenge")
+	logDebug(e.logger, r, &c.Config, "user passed the challenge", zap.String("action", "pass"))
 
 	ipBlockRaw := caddyhttp.GetVar(r.Context(), core.VarIPBlock)
 	if ipBlockRaw != nil {
@@ -191,14 +191,14 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		c.DecPending(ipBlock)
 	}
 
-	redir, err = normalizeRedirect(redir)
+	normalizedRedir, err := normalizeRedirect(redir)
 	if err != nil {
-		e.logger.Debug("invalid redirect URL", zap.String("redir", redir), zap.Error(err))
-		return respondFailure(w, r, &c.Config, "invalid redirect URL", false, http.StatusBadRequest, ".")
+		logDebug(e.logger, r, &c.Config, "invalid redirect URL", zap.String("action", "fail"), zap.String("reason", "invalid_redirect"), zap.Int("status", http.StatusBadRequest), zap.String("redir", redir), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "invalid redirect URL", "invalid_redirect", false, http.StatusBadRequest, ".")
 	}
 
 	w.Header().Set(c.HeaderName, "PASS")
-	http.Redirect(w, r, redir, http.StatusSeeOther) // #nosec G710 -- redir is normalized to a path-only redirect target.
+	http.Redirect(w, r, normalizedRedir, http.StatusSeeOther) // #nosec G710 -- normalizedRedir is normalized to a path-only redirect target.
 	return nil
 }
 
@@ -237,8 +237,16 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp
 	if ipBlock, err := ipblock.NewIPBlock(net.ParseIP(getClientIP(r)), c.PrefixCfg); err == nil {
 		caddyhttp.SetVar(r.Context(), core.VarIPBlock, ipBlock)
 		if c.ContainsBlocklist(ipBlock) {
-			e.logger.Debug("IP is blocked", zap.String("ip", ipBlock.ToIPNet(c.PrefixCfg).String()))
-			return respondFailure(w, r, &c.Config, "", true, http.StatusForbidden, ".")
+			logDebug(
+				e.logger,
+				r,
+				&c.Config,
+				"IP is blocked",
+				zap.String("action", "block"),
+				zap.String("reason", "ip_blocked"),
+				zap.Int("status", http.StatusForbidden),
+			)
+			return respondFailure(w, r, &c.Config, "", "ip_blocked", true, http.StatusForbidden, ".")
 		}
 	}
 
@@ -251,7 +259,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp
 		return e.answerHandle(w, r)
 	}
 
-	return respondFailure(w, r, &c.Config, "Not found", false, http.StatusNotFound, ".")
+	return respondFailure(w, r, &c.Config, "Not found", "not_found", false, http.StatusNotFound, ".")
 }
 
 func (e *Endpoint) Provision(ctx caddy.Context) error {
