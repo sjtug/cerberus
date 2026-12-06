@@ -277,10 +277,8 @@ func setupRequestID(r *http.Request) *http.Request {
 	var id string
 	if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok && repl != nil {
 		if extra, hasExtra := r.Context().Value(caddyhttp.ExtraLogFieldsCtxKey).(*caddyhttp.ExtraLogFields); hasExtra && extra != nil {
-			if _, ok := caddyhttp.GetVar(r.Context(), "uuid").(fmt.Stringer); ok {
-				if v, ok := repl.GetString("http.request.uuid"); ok {
-					id = v
-				}
+			if v, ok := repl.GetString("http.request.uuid"); ok {
+				id = v
 			}
 		}
 	}
