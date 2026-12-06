@@ -50,6 +50,9 @@ func normalizeRedirect(redir string) (string, error) {
 	u.Path = strings.ReplaceAll(u.Path, "\\", "/")
 	u.RawPath = ""
 
+	if u.Hostname() != "" {
+		return "", fmt.Errorf("redirect URL must be a local path")
+	}
 	if u.IsAbs() || u.Host != "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
 		return "", fmt.Errorf("redirect URL must be a local path")
 	}
