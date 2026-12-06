@@ -7,18 +7,23 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/a-h/templ"
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/invopop/ctxi18n"
 	"github.com/invopop/ctxi18n/i18n"
 	"github.com/sjtug/cerberus/core"
+	"github.com/sjtug/cerberus/internal/ipblock"
 	"github.com/sjtug/cerberus/web"
 	"github.com/zeebo/blake3"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 const (
@@ -124,7 +129,91 @@ func calcSignature(challenge string, nonce uint32, ts int64, c *core.Instance) s
 	return hex.EncodeToString(signature)
 }
 
-func respondFailure(w http.ResponseWriter, r *http.Request, c *core.Config, msg string, blocked bool, status int, baseURL string) error {
+func getClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	address, ok := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
+	if !ok || address == "" {
+		address = r.RemoteAddr
+	}
+	clientIP, _, err := net.SplitHostPort(address)
+	if err != nil {
+		clientIP = address // no port
+	}
+
+	return clientIP
+}
+
+func getRequestID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	id, _ := caddyhttp.GetVar(r.Context(), core.VarReqID).(string)
+	return id
+}
+
+func requestLogFields(r *http.Request, cfg *core.Config, extra ...zap.Field) []zap.Field {
+	fields := make([]zap.Field, 0, 7+len(extra))
+	if r != nil {
+		if reqID := getRequestID(r); reqID != "" {
+			fields = append(fields, zap.String("request_id", reqID))
+		}
+		if clientIP := getClientIP(r); clientIP != "" {
+			fields = append(fields, zap.String("client_ip", clientIP))
+		}
+		if cfg != nil {
+			if ipBlock, ok := caddyhttp.GetVar(r.Context(), core.VarIPBlock).(ipblock.IPBlock); ok {
+				fields = append(fields, zap.String("ip", ipBlock.ToIPNet(cfg.PrefixCfg).String()))
+			}
+		}
+		if r.Host != "" {
+			fields = append(fields, zap.String("host", r.Host))
+		}
+		if r.Method != "" {
+			fields = append(fields, zap.String("method", r.Method))
+		}
+		if r.URL != nil {
+			if uri := r.URL.RequestURI(); uri != "" {
+				fields = append(fields, zap.String("uri", uri))
+			}
+		}
+		if ua := r.UserAgent(); ua != "" {
+			fields = append(fields, zap.String("user_agent", ua))
+		}
+	}
+	fields = append(fields, extra...)
+	return fields
+}
+
+func logDebug(logger *zap.Logger, r *http.Request, cfg *core.Config, msg string, extra ...zap.Field) {
+	if logger == nil || !logger.Core().Enabled(zapcore.DebugLevel) {
+		return
+	}
+	logger.Debug(msg, requestLogFields(r, cfg, extra...)...)
+}
+
+func recordFailureMetadata(r *http.Request, reason string) {
+	if r == nil {
+		return
+	}
+	reqID := getRequestID(r)
+	if reason != "" {
+		caddyhttp.SetVar(r.Context(), core.VarReason, reason)
+	}
+	if extra, ok := r.Context().Value(caddyhttp.ExtraLogFieldsCtxKey).(*caddyhttp.ExtraLogFields); ok && extra != nil {
+		if reqID != "" {
+			extra.Set(zap.String("cerberus_request_id", reqID))
+		}
+		if reason != "" {
+			extra.Set(zap.String("cerberus_reason", reason))
+		}
+	}
+}
+
+func respondFailure(w http.ResponseWriter, r *http.Request, c *core.Config, msg string, reason string, blocked bool, status int, baseURL string) error {
+	recordFailureMetadata(r, reason)
+
 	// Do not cache failure responses.
 	w.Header().Set("Cache-Control", "no-cache")
 
@@ -177,7 +266,33 @@ func setupLocale(r *http.Request) (*http.Request, error) {
 }
 
 func setupRequestID(r *http.Request) *http.Request {
-	id := uuid.New().String()
+	if _, ok := r.Context().Value(caddyhttp.VarsCtxKey).(map[string]any); !ok {
+		r = r.WithContext(context.WithValue(r.Context(), caddyhttp.VarsCtxKey, make(map[string]any)))
+	}
+
+	if existing := getRequestID(r); existing != "" {
+		return r
+	}
+
+	var id string
+	if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok && repl != nil {
+		if extra, hasExtra := r.Context().Value(caddyhttp.ExtraLogFieldsCtxKey).(*caddyhttp.ExtraLogFields); hasExtra && extra != nil {
+			if _, ok := caddyhttp.GetVar(r.Context(), "uuid").(fmt.Stringer); ok {
+				if v, ok := repl.GetString("http.request.uuid"); ok {
+					id = v
+				}
+			}
+		}
+	}
+	if id == "" {
+		if rid, ok := caddyhttp.GetVar(r.Context(), "uuid").(fmt.Stringer); ok && rid != nil {
+			id = rid.String()
+		}
+	}
+	if id == "" {
+		id = uuid.New().String()
+	}
+
 	caddyhttp.SetVar(r.Context(), core.VarReqID, id)
 	return r
 }

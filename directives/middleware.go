@@ -30,16 +30,6 @@ type Middleware struct {
 	logger   *zap.Logger
 }
 
-func getClientIP(r *http.Request) string {
-	address := caddyhttp.GetVar(r.Context(), caddyhttp.ClientIPVarKey).(string)
-	clientIP, _, err := net.SplitHostPort(address)
-	if err != nil {
-		clientIP = address // no port
-	}
-
-	return clientIP
-}
-
 func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
 	c := m.instance
 
@@ -54,12 +44,20 @@ func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
 		if count > c.MaxPending {
 			m.logger.Info(
 				"Max failed/active challenges reached for IP block, rejecting",
-				zap.String("ip", ipBlock.ToIPNet(c.PrefixCfg).String()),
+				requestLogFields(
+					r,
+					&c.Config,
+					zap.String("action", "reject"),
+					zap.String("reason", "max_challenges_exceeded"),
+					zap.Int("status", http.StatusForbidden),
+					zap.Int32("pending", count),
+					zap.Int32("max_pending", c.MaxPending),
+				)...,
 			)
 			c.InsertBlocklist(ipBlock)
 			c.RemovePending(ipBlock)
 
-			return respondFailure(w, r, &c.Config, "IP blocked", true, http.StatusForbidden, m.BaseURL)
+			return respondFailure(w, r, &c.Config, "IP blocked", "max_challenges_exceeded", true, http.StatusForbidden, m.BaseURL)
 		}
 	}
 
@@ -67,7 +65,7 @@ func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
 
 	challenge, err := challengeFor(r, c)
 	if err != nil {
-		m.logger.Error("failed to calculate challenge", zap.Error(err))
+		m.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
@@ -92,8 +90,16 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	if ipBlock, err := ipblock.NewIPBlock(net.ParseIP(getClientIP(r)), c.PrefixCfg); err == nil {
 		caddyhttp.SetVar(r.Context(), core.VarIPBlock, ipBlock)
 		if c.ContainsBlocklist(ipBlock) {
-			m.logger.Debug("IP is blocked", zap.String("ip", ipBlock.ToIPNet(c.PrefixCfg).String()))
-			return respondFailure(w, r, &c.Config, "", true, http.StatusForbidden, m.BaseURL)
+			logDebug(
+				m.logger,
+				r,
+				&c.Config,
+				"IP is blocked",
+				zap.String("action", "block"),
+				zap.String("reason", "ip_blocked"),
+				zap.Int("status", http.StatusForbidden),
+			)
+			return respondFailure(w, r, &c.Config, "", "ip_blocked", true, http.StatusForbidden, m.BaseURL)
 		}
 	}
 
@@ -107,12 +113,12 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// Get the "cerberus-auth" cookie
 	cookie, err := r.Cookie(c.CookieName)
 	if err != nil {
-		m.logger.Debug("cookie not found", zap.Error(err))
+		logDebug(m.logger, r, &c.Config, "cookie not found", zap.Error(err))
 		return m.invokeAuth(w, r)
 	}
 
 	if err := validateCookie(cookie); err != nil {
-		m.logger.Debug("invalid cookie", zap.Error(err))
+		logDebug(m.logger, r, &c.Config, "invalid cookie", zap.Error(err))
 		return m.invokeAuth(w, r)
 	}
 
@@ -120,11 +126,11 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return c.GetPublicKey(), nil
 	}, jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()}))
 	if err != nil {
-		m.logger.Debug("invalid token", zap.Error(err))
+		logDebug(m.logger, r, &c.Config, "invalid token", zap.Error(err))
 	}
 
 	if err := validateToken(token); err != nil {
-		m.logger.Debug("invalid token", zap.Error(err))
+		logDebug(m.logger, r, &c.Config, "invalid token", zap.Error(err))
 		return m.invokeAuth(w, r)
 	}
 
@@ -134,37 +140,37 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	// First we check approval state.
 	approvalIDRaw, ok := claims["approval_id"].(string)
 	if !ok {
-		m.logger.Debug("token does not contain valid approval_id claim")
+		logDebug(m.logger, r, &c.Config, "token does not contain valid approval_id claim")
 		return m.invokeAuth(w, r)
 	}
 
 	approvalID, err := uuid.Parse(approvalIDRaw)
 	if err != nil {
-		m.logger.Debug("invalid approval_id", zap.String("approval_id", approvalIDRaw), zap.Error(err))
+		logDebug(m.logger, r, &c.Config, "invalid approval_id", zap.String("approval_id", approvalIDRaw), zap.Error(err))
 		return m.invokeAuth(w, r)
 	}
 
 	approved := c.DecApproval(approvalID)
 	if !approved {
-		m.logger.Debug("approval not found", zap.String("approval_id", approvalIDRaw))
+		logDebug(m.logger, r, &c.Config, "approval not found", zap.String("approval_id", approvalIDRaw))
 		return m.invokeAuth(w, r)
 	}
 
 	// Then we check user fingerprint matches the challenge to prevent cookie reuse.
 	challenge, ok := claims["challenge"].(string)
 	if !ok {
-		m.logger.Debug("token does not contain valid challenge claim")
+		logDebug(m.logger, r, &c.Config, "token does not contain valid challenge claim")
 		return m.invokeAuth(w, r)
 	}
 
 	expected, err := challengeFor(r, c)
 	if err != nil {
-		m.logger.Error("failed to calculate challenge", zap.Error(err))
+		m.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
 	if challenge != expected {
-		m.logger.Debug("challenge mismatch", zap.String("expected", expected), zap.String("actual", challenge))
+		logDebug(m.logger, r, &c.Config, "challenge mismatch", zap.String("expected", expected), zap.String("actual", challenge))
 		return m.invokeAuth(w, r)
 	}
 
