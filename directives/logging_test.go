@@ -113,7 +113,9 @@ func TestSetupRequestID(t *testing.T) {
 
 	t.Run("reuses caddy uuid var without ExtraLogFields", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "https://mirror.example.edu.cn/test", nil)
-		ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, map[string]any{})
+		ctx := context.WithValue(req.Context(), caddyhttp.VarsCtxKey, map[string]any{
+			"uuid": uuid.New(),
+		})
 		req = req.WithContext(ctx)
 		caddyhttp.NewTestReplacer(req)
 
