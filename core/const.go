@@ -7,6 +7,6 @@ const (
 	VarIPBlock = "cerberus-block"
 	VarReqID   = "cerberus-request-id"
 	VarReason  = "cerberus-reason"
-	Version    = "v0.4.9"
+	Version    = "v0.5.0"
 	NonceTTL   = 2 * time.Minute
 )
