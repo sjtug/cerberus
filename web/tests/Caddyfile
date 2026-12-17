@@ -58,7 +58,7 @@ https://localhost:9693 {
 	}
 
 	@except_cerberus_endpoint {
-		not path /.cerberus/*
+		not path /.cerberus/* *.iso
 	}
 
 	cerberus @except_cerberus_endpoint {

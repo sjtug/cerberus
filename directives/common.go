@@ -290,22 +290,27 @@ func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
 		maxAllowed = c.MaxDifficulty
 	}
 
-	d := int64(c.Difficulty)
+	d := c.Difficulty
 	if m != nil {
 		if m.Difficulty > 0 {
-			d = int64(m.Difficulty)
+			d = m.Difficulty
 		}
-		if vd, status := parseDifficultyVar(r, m.DifficultyVar); status == parsedValid && vd > d {
-			d = vd
+		if vd, status := parseDifficultyVar(r, m.DifficultyVar); status == parsedValid && vd > 0 {
+			if vd > core.MaxSupportedDifficulty {
+				vd = core.MaxSupportedDifficulty
+			}
+			if int(vd) > d {
+				d = int(vd)
+			}
 		}
 	}
-	if d > int64(maxAllowed) {
-		d = int64(maxAllowed)
+	if d > maxAllowed {
+		d = maxAllowed
 	}
 	if d < 1 {
 		d = 1
 	}
-	return int(d)
+	return d
 }
 
 // claimDifficulty extracts the signed JWT "difficulty" claim.
