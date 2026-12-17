@@ -46,11 +46,23 @@ xcaddy build --with github.com/sjtug/cerberus@dist
 
 Check [Caddyfile](Caddyfile) for an example configuration.
 
+### Per-Route & Request-Variable Difficulty
+
+- **Bit-level difficulty (`1..16`)**: each difficulty unit requires **2 leading zero bits** (big-endian) in the BLAKE3 PoW hash, matching the 32-bit solver mask (`1` = 2 zero bits, `16` = 32 zero bits).
+- **Global `cerberus` options**:
+  - `difficulty <1..16>` — default baseline difficulty (default `4`).
+  - `max_difficulty <1..16>` — upper clamp on escalated difficulties (default `12`, or `difficulty` when higher; must be `>= difficulty` and `<= 16`).
+- **Per-route `cerberus` middleware options**:
+  - `difficulty <1..16>` — explicit per-route difficulty override (can be higher or lower than global `difficulty`).
+  - `difficulty_var <var_name>` — optional generic Caddy HTTP request variable name (set by `vars` or any upstream middleware). Exact `int64`-representable integers and canonical decimal strings escalate `max(routeOrGlobal, var)` clamped to `max_difficulty`; absent, non-positive, fractional, overflowing, or malformed values are ignored.
+- **Monotone cookies & step-up**: solved JWT cookies carry their verified `"difficulty"` claim (`token.difficulty >= required` passes automatically). Stepping up a valid lower-tier cookie preserves that browser cookie and avoids burning approvals until the stronger proof succeeds.
+- **Rolling upgrades**: baseline challenges remain wire-compatible in both directions with v0.5.0. When rolling out stepped challenges across multiple nodes, upgrade all `cerberus_endpoint` (`/answer`) handlers **before** enabling stepped difficulty issuance.
+
 ## Roadmap
 
 - [x] More frequent challenges (each solution only grants a few accesses)
 - [x] More frequent challenge rotation (per week -> per request)
-- [ ] Configurable challenge difficulty for each route
+- [x] Configurable challenge difficulty for each route
 - [x] "block_only" mode to serve as a blocklist even a route is not protected by PoW challenge
 - [x] ~~RandomX PoW~~ unacceptably slow. Use blake3 (wasm) instead.
 - [x] I18n

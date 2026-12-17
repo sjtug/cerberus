@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -125,126 +126,202 @@ func challengeFor(r *http.Request, c *core.Instance, difficulty int) (string, er
 	return blake3sum(payload)
 }
 
-func calcSignature(challenge string, difficulty int, nonce uint32, ts int64, c *core.Instance) string {
-	if difficulty == c.Difficulty {
-		payload := fmt.Sprintf("Challenge=%s,Nonce=%d,TS=%d,IV=%s", challenge, nonce, ts, IV2)
-		signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
-		return hex.EncodeToString(signature)
-	}
+func calcLegacySignature(challenge string, nonce uint32, ts int64, c *core.Instance) string {
+	payload := fmt.Sprintf("Challenge=%s,Nonce=%d,TS=%d,IV=%s", challenge, nonce, ts, IV2)
+	signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
+	return hex.EncodeToString(signature)
+}
+
+func calcSteppedSignature(challenge string, difficulty int, nonce uint32, ts int64, c *core.Instance) string {
 	payload := fmt.Sprintf("Challenge=%s,Difficulty=%d,Nonce=%d,TS=%d,IV=%s", challenge, difficulty, nonce, ts, IV2)
 	signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
-	// Prefix with non-hex 's' so legacy plain-hex Ed25519 signatures ([0-9a-f]+)
+	// Prefix with non-hex 's' so legacy plain-hex Ed25519 signatures ([0-9a-f]{128})
 	// can never collide with stepped difficulty signatures.
 	return fmt.Sprintf("s%d.%s", difficulty, hex.EncodeToString(signature))
 }
 
-func parseSignatureDifficulty(sig string, defaultDifficulty, maxDifficulty int) (int, error) {
+func calcSignature(challenge string, difficulty int, nonce uint32, ts int64, c *core.Instance) string {
+	if difficulty == c.Difficulty {
+		return calcLegacySignature(challenge, nonce, ts, c)
+	}
+	return calcSteppedSignature(challenge, difficulty, nonce, ts, c)
+}
+
+// parseSignatureWireFormat parses the wire format of an incoming signature:
+//
+//	LegacySig  = 128HEXDIG-LOWER
+//	SteppedSig = "s" Difficulty "." 128HEXDIG-LOWER   (canonical 1..maxAllowed, no leading zeros)
+//
+// Returns (difficulty, isStepped, err). Dispatching verification strictly on the
+// parsed wire format ensures a live reload of global difficulty never invalidates
+// an in-flight stepped challenge whose difficulty now equals the new global baseline.
+func parseSignatureWireFormat(sig string, defaultDifficulty, maxDifficulty int) (int, bool, error) {
+	maxAllowed := core.MaxSupportedDifficulty
+	if maxDifficulty > 0 && maxDifficulty < maxAllowed {
+		maxAllowed = maxDifficulty
+	}
 	if !strings.HasPrefix(sig, "s") {
-		return defaultDifficulty, nil
+		if strings.ContainsRune(sig, '.') {
+			return 0, false, errors.New("malformed signature format")
+		}
+		return defaultDifficulty, false, nil
 	}
 	dot := strings.IndexByte(sig, '.')
 	if dot <= 1 || dot == len(sig)-1 {
-		return 0, errors.New("malformed stepped difficulty signature")
+		return 0, false, errors.New("malformed stepped difficulty signature")
 	}
-	d, err := strconv.Atoi(sig[1:dot])
-	if err != nil || d < 1 {
-		return 0, errors.New("invalid stepped difficulty in signature")
+	diffStr := sig[1:dot]
+	// Reject leading zeros, signs, or non-ASCII digits for canonical wire encoding.
+	if diffStr[0] < '1' || diffStr[0] > '9' {
+		return 0, false, errors.New("non-canonical stepped difficulty in signature")
 	}
-	if maxDifficulty > 0 && d > maxDifficulty {
-		return 0, errors.New("stepped difficulty exceeds max_difficulty")
+	for i := 1; i < len(diffStr); i++ {
+		if diffStr[i] < '0' || diffStr[i] > '9' {
+			return 0, false, errors.New("invalid stepped difficulty in signature")
+		}
 	}
-	return d, nil
+	d, err := strconv.Atoi(diffStr)
+	if err != nil || d < 1 || d > maxAllowed {
+		return 0, false, errors.New("stepped difficulty out of range")
+	}
+	hexPart := sig[dot+1:]
+	if len(hexPart) != ed25519.SignatureSize*2 {
+		return 0, false, errors.New("invalid stepped signature length")
+	}
+	for i := 0; i < len(hexPart); i++ {
+		ch := hexPart[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return 0, false, errors.New("invalid stepped signature hex")
+		}
+	}
+	return d, true, nil
 }
 
-func parseDifficultyVar(r *http.Request, varName string) int {
-	if r == nil || varName == "" {
-		return 0
-	}
-	raw := caddyhttp.GetVar(r.Context(), varName)
+type parsedIntStatus uint8
+
+const (
+	parsedAbsent parsedIntStatus = iota
+	parsedValid
+	parsedInvalid
+)
+
+// parseStrictInt64 parses an exact int64 value across supported Go/JSON types.
+// Missing/nil yields parsedAbsent; NaN, Inf, fractional floats, out-of-int64
+// overflows (including uint64 > MaxInt64 and overflowing strings), and unknown
+// types uniformly yield parsedInvalid.
+func parseStrictInt64(raw any) (int64, parsedIntStatus) {
 	if raw == nil {
-		return 0
+		return 0, parsedAbsent
 	}
 	switch v := raw.(type) {
 	case int:
-		return v
+		return int64(v), parsedValid
+	case int8:
+		return int64(v), parsedValid
+	case int16:
+		return int64(v), parsedValid
 	case int32:
-		return int(v)
+		return int64(v), parsedValid
 	case int64:
-		if v > math.MaxInt {
-			return math.MaxInt
-		}
-		if v < 0 {
-			return 0
-		}
-		return int(v)
+		return v, parsedValid
 	case uint:
-		if uint64(v) > math.MaxInt {
-			return math.MaxInt
+		if uint64(v) > math.MaxInt64 {
+			return 0, parsedInvalid
 		}
-		return int(v) // #nosec G115 -- range checked above
+		return int64(v), parsedValid // #nosec G115 -- range checked above
+	case uint8:
+		return int64(v), parsedValid
+	case uint16:
+		return int64(v), parsedValid
+	case uint32:
+		return int64(v), parsedValid
 	case uint64:
-		if v > math.MaxInt {
-			return math.MaxInt
+		if v > math.MaxInt64 {
+			return 0, parsedInvalid
 		}
-		return int(v) // #nosec G115 -- range checked above
+		return int64(v), parsedValid // #nosec G115 -- range checked above
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f < -9007199254740992 || f > 9007199254740992 {
+			return 0, parsedInvalid
+		}
+		return int64(f), parsedValid
 	case float64:
-		if v >= float64(math.MaxInt) {
-			return math.MaxInt
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < -9007199254740992 || v > 9007199254740992 {
+			return 0, parsedInvalid
 		}
-		if v < 0 {
-			return 0
+		return int64(v), parsedValid
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if s == "" {
+			return 0, parsedInvalid
 		}
-		return int(v)
-	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(v))
+		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
-			return 0
+			return 0, parsedInvalid
 		}
-		return n
+		return n, parsedValid
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return 0, parsedInvalid
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return 0, parsedInvalid
+		}
+		return n, parsedValid
 	default:
-		return 0
+		return 0, parsedInvalid
 	}
 }
 
+func parseDifficultyVar(r *http.Request, varName string) (int64, parsedIntStatus) {
+	if r == nil || varName == "" {
+		return 0, parsedAbsent
+	}
+	raw := caddyhttp.GetVar(r.Context(), varName)
+	return parseStrictInt64(raw)
+}
+
 func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
-	d := c.Difficulty
+	maxAllowed := core.MaxSupportedDifficulty
+	if c.MaxDifficulty > 0 && c.MaxDifficulty < maxAllowed {
+		maxAllowed = c.MaxDifficulty
+	}
+
+	d := int64(c.Difficulty)
 	if m != nil {
 		if m.Difficulty > 0 {
-			d = m.Difficulty
+			d = int64(m.Difficulty)
 		}
-		if vd := parseDifficultyVar(r, m.DifficultyVar); vd > d {
+		if vd, status := parseDifficultyVar(r, m.DifficultyVar); status == parsedValid && vd > d {
 			d = vd
 		}
 	}
-	if c.MaxDifficulty > 0 && d > c.MaxDifficulty {
-		d = c.MaxDifficulty
+	if d > int64(maxAllowed) {
+		d = int64(maxAllowed)
 	}
 	if d < 1 {
 		d = 1
 	}
-	return d
+	return int(d)
 }
 
-func claimDifficulty(claims jwt.MapClaims, fallback int) int {
-	raw, ok := claims["difficulty"]
-	if !ok || raw == nil {
-		return fallback
+// claimDifficulty extracts the signed JWT "difficulty" claim.
+// Returns (fallback, true) when absent (legacy v0.5.0 cookies),
+// (d, true) when present and valid in 1..MaxSupportedDifficulty,
+// and (0, false) when present but malformed or out of range.
+func claimDifficulty(claims jwt.MapClaims, fallback int) (int, bool) {
+	raw, exists := claims["difficulty"]
+	if !exists {
+		return fallback, true
 	}
-	switch v := raw.(type) {
-	case float64:
-		if int(v) >= 1 {
-			return int(v)
-		}
-	case int:
-		if v >= 1 {
-			return v
-		}
-	case int64:
-		if int(v) >= 1 {
-			return int(v)
-		}
+	n, status := parseStrictInt64(raw)
+	if status != parsedValid || n < 1 || n > core.MaxSupportedDifficulty {
+		return 0, false
 	}
-	return fallback
+	return int(n), true
 }
 
 func getClientIP(r *http.Request) string {

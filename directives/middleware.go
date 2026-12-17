@@ -35,38 +35,42 @@ type Middleware struct {
 	logger   *zap.Logger
 }
 
-func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request, difficulty int) error {
+func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request, difficulty int, clearExisting bool, countPending bool) error {
 	c := m.instance
 
 	// Make sure the response is not cached so that users always see the latest challenge.
 	w.Header().Set("Cache-Control", "no-cache")
 
-	ipBlockRaw := caddyhttp.GetVar(r.Context(), core.VarIPBlock)
-	if ipBlockRaw != nil {
-		ipBlock := ipBlockRaw.(ipblock.IPBlock)
+	if countPending {
+		ipBlockRaw := caddyhttp.GetVar(r.Context(), core.VarIPBlock)
+		if ipBlockRaw != nil {
+			ipBlock := ipBlockRaw.(ipblock.IPBlock)
 
-		count := c.IncPending(ipBlock)
-		if count > c.MaxPending {
-			m.logger.Info(
-				"Max failed/active challenges reached for IP block, rejecting",
-				requestLogFields(
-					r,
-					&c.Config,
-					zap.String("action", "reject"),
-					zap.String("reason", "max_challenges_exceeded"),
-					zap.Int("status", http.StatusForbidden),
-					zap.Int32("pending", count),
-					zap.Int32("max_pending", c.MaxPending),
-				)...,
-			)
-			c.InsertBlocklist(ipBlock)
-			c.RemovePending(ipBlock)
+			count := c.IncPending(ipBlock)
+			if count > c.MaxPending {
+				m.logger.Info(
+					"Max failed/active challenges reached for IP block, rejecting",
+					requestLogFields(
+						r,
+						&c.Config,
+						zap.String("action", "reject"),
+						zap.String("reason", "max_challenges_exceeded"),
+						zap.Int("status", http.StatusForbidden),
+						zap.Int32("pending", count),
+						zap.Int32("max_pending", c.MaxPending),
+					)...,
+				)
+				c.InsertBlocklist(ipBlock)
+				c.RemovePending(ipBlock)
 
-			return respondFailure(w, r, &c.Config, "IP blocked", "max_challenges_exceeded", true, http.StatusForbidden, m.BaseURL)
+				return respondFailure(w, r, &c.Config, "IP blocked", "max_challenges_exceeded", true, http.StatusForbidden, m.BaseURL)
+			}
 		}
 	}
 
-	clearCookie(w, c.CookieName)
+	if clearExisting {
+		clearCookie(w, c.CookieName)
+	}
 
 	challenge, err := challengeFor(r, c, difficulty)
 	if err != nil {
@@ -121,12 +125,12 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	cookie, err := r.Cookie(c.CookieName)
 	if err != nil {
 		logDebug(m.logger, r, &c.Config, "cookie not found", zap.Error(err))
-		return m.invokeAuth(w, r, requiredDifficulty)
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
 	if err := validateCookie(cookie); err != nil {
 		logDebug(m.logger, r, &c.Config, "invalid cookie", zap.Error(err))
-		return m.invokeAuth(w, r, requiredDifficulty)
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
 	token, err := jwt.ParseWithClaims(cookie.Value, jwt.MapClaims{}, func(_ *jwt.Token) (interface{}, error) {
@@ -138,45 +142,23 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 
 	if err := validateToken(token); err != nil {
 		logDebug(m.logger, r, &c.Config, "invalid token", zap.Error(err))
-		return m.invokeAuth(w, r, requiredDifficulty)
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
-	// Metadata structure correct. Check difficulty before consuming an approval.
+	// Perform all non-mutating claim, difficulty, and fingerprint checks BEFORE
+	// decrementing approval state so invalid or step-up requests never burn approvals.
 	claims := token.Claims.(jwt.MapClaims)
 
-	tokenDifficulty := claimDifficulty(claims, c.Difficulty)
-	if tokenDifficulty < requiredDifficulty {
-		logDebug(m.logger, r, &c.Config, "token difficulty below required",
-			zap.Int("token_difficulty", tokenDifficulty),
-			zap.Int("required_difficulty", requiredDifficulty),
-		)
-		return m.invokeAuth(w, r, requiredDifficulty)
-	}
-
-	// Now check approval state.
-	approvalIDRaw, ok := claims["approval_id"].(string)
+	tokenDifficulty, ok := claimDifficulty(claims, c.Difficulty)
 	if !ok {
-		logDebug(m.logger, r, &c.Config, "token does not contain valid approval_id claim")
-		return m.invokeAuth(w, r, requiredDifficulty)
+		logDebug(m.logger, r, &c.Config, "token contains invalid difficulty claim")
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
-	approvalID, err := uuid.Parse(approvalIDRaw)
-	if err != nil {
-		logDebug(m.logger, r, &c.Config, "invalid approval_id", zap.String("approval_id", approvalIDRaw), zap.Error(err))
-		return m.invokeAuth(w, r, requiredDifficulty)
-	}
-
-	approved := c.DecApproval(approvalID)
-	if !approved {
-		logDebug(m.logger, r, &c.Config, "approval not found", zap.String("approval_id", approvalIDRaw))
-		return m.invokeAuth(w, r, requiredDifficulty)
-	}
-
-	// Then we check user fingerprint matches the challenge to prevent cookie reuse.
 	challenge, ok := claims["challenge"].(string)
 	if !ok {
 		logDebug(m.logger, r, &c.Config, "token does not contain valid challenge claim")
-		return m.invokeAuth(w, r, requiredDifficulty)
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
 	expected, err := challengeFor(r, c, tokenDifficulty)
@@ -187,7 +169,40 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 
 	if challenge != expected {
 		logDebug(m.logger, r, &c.Config, "challenge mismatch", zap.String("expected", expected), zap.String("actual", challenge))
-		return m.invokeAuth(w, r, requiredDifficulty)
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
+	}
+
+	approvalIDRaw, ok := claims["approval_id"].(string)
+	if !ok {
+		logDebug(m.logger, r, &c.Config, "token does not contain valid approval_id claim")
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
+	}
+
+	approvalID, err := uuid.Parse(approvalIDRaw)
+	if err != nil {
+		logDebug(m.logger, r, &c.Config, "invalid approval_id", zap.String("approval_id", approvalIDRaw), zap.Error(err))
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
+	}
+
+	if tokenDifficulty < requiredDifficulty {
+		logDebug(m.logger, r, &c.Config, "token difficulty below required",
+			zap.Int("token_difficulty", tokenDifficulty),
+			zap.Int("required_difficulty", requiredDifficulty),
+		)
+		// Preserve the browser's valid lower-tier cookie when its approval is still active,
+		// and deduplicate pending increments per (approval_id, requiredDifficulty).
+		stillValid := c.HasApproval(approvalID)
+		countPending := true
+		if stillValid {
+			countPending = c.MarkStepUpPending(approvalID, requiredDifficulty)
+		}
+		return m.invokeAuth(w, r, requiredDifficulty, !stillValid, countPending)
+	}
+
+	approved := c.DecApproval(approvalID)
+	if !approved {
+		logDebug(m.logger, r, &c.Config, "approval not found", zap.String("approval_id", approvalIDRaw))
+		return m.invokeAuth(w, r, requiredDifficulty, true, true)
 	}
 
 	// OK: Continue to the next handler
@@ -217,8 +232,8 @@ func (m *Middleware) Validate() error {
 	if m.BaseURL == "" {
 		return fmt.Errorf("base_url is required")
 	}
-	if m.Difficulty < 0 {
-		return fmt.Errorf("difficulty must be non-negative")
+	if m.Difficulty < 0 || m.Difficulty > core.MaxSupportedDifficulty {
+		return fmt.Errorf("difficulty must be between 0 and %d", core.MaxSupportedDifficulty)
 	}
 	return nil
 }

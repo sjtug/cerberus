@@ -19,6 +19,7 @@ const (
 	DefaultHeaderName        = "X-Cerberus-Status"
 	DefaultDifficulty        = 4
 	DefaultMaxDifficulty     = 12
+	MaxSupportedDifficulty   = 16
 	DefaultMaxPending        = 128
 	DefaultAccessPerApproval = 8
 	DefaultBlockTTL          = time.Hour * 24 // 1 day
@@ -32,9 +33,10 @@ const (
 )
 
 type Config struct {
-	// Challenge difficulty (number of leading zeroes in the hash).
+	// Challenge difficulty (number of 2-bit leading-zero steps required in the hash,
+	// i.e. 2*Difficulty leading zero bits; supported range 1..16).
 	Difficulty int `json:"difficulty,omitempty"`
-	// Upper bound on per-route or request-variable escalated challenge difficulty.
+	// Upper bound on per-route or request-variable escalated challenge difficulty (1..16).
 	MaxDifficulty int `json:"max_difficulty,omitempty"`
 	// When set to true, the handler will drop the connection instead of returning a 403 if the IP is blocked.
 	Drop bool `json:"drop,omitempty"`
@@ -79,7 +81,7 @@ func (c *Config) Provision(logger *zap.Logger) error {
 	}
 	if c.MaxDifficulty == 0 {
 		c.MaxDifficulty = DefaultMaxDifficulty
-		if c.Difficulty > c.MaxDifficulty {
+		if c.Difficulty > c.MaxDifficulty && c.Difficulty <= MaxSupportedDifficulty {
 			c.MaxDifficulty = c.Difficulty
 		}
 	}
@@ -150,11 +152,11 @@ func (c *Config) Provision(logger *zap.Logger) error {
 }
 
 func (c *Config) Validate() error {
-	if c.Difficulty < 1 {
-		return errors.New("difficulty must be at least 1")
+	if c.Difficulty < 1 || c.Difficulty > MaxSupportedDifficulty {
+		return fmt.Errorf("difficulty must be between 1 and %d", MaxSupportedDifficulty)
 	}
-	if c.MaxDifficulty < 0 {
-		return errors.New("max_difficulty must be non-negative")
+	if c.MaxDifficulty < 0 || c.MaxDifficulty > MaxSupportedDifficulty {
+		return fmt.Errorf("max_difficulty must be between 0 and %d", MaxSupportedDifficulty)
 	}
 	if c.MaxDifficulty > 0 && c.MaxDifficulty < c.Difficulty {
 		return errors.New("max_difficulty must be at least difficulty")
