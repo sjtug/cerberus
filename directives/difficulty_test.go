@@ -357,7 +357,13 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyCookie := &http.Cookie{Name: inst.CookieName, Value: tokenStr}
+	legacyCookie := &http.Cookie{
+		Name:     inst.CookieName,
+		Value:    tokenStr,
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
 
 	nextOK := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
 		w.WriteHeader(http.StatusOK)
