@@ -1,6 +1,7 @@
 package core
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -38,13 +39,29 @@ func hashUUID(id uuid.UUID) uint32 {
 	return uint32(hash & 0xffffffff)
 }
 
+type stepUpKey struct {
+	approvalID uuid.UUID
+	difficulty int
+}
+
+func hashStepUpKey(k stepUpKey) uint32 {
+	var buf [20]byte
+	copy(buf[:16], k.approvalID[:])
+	binary.BigEndian.PutUint32(buf[16:], uint32(k.difficulty)) // #nosec G115 -- difficulty is bounded to 1..16
+	hash := xxh3.Hash(buf[:])
+	return uint32(hash & 0xffffffff)
+}
+
 type InstanceState struct {
-	fp        string
-	pending   freelru.Cache[ipblock.IPBlock, *atomic.Int32]
-	blocklist freelru.Cache[ipblock.IPBlock, struct{}]
-	approval  freelru.Cache[uuid.UUID, *atomic.Int32]
-	usedNonce *expiremap.ExpireMap[uint32, struct{}]
-	stop      chan struct{}
+	fp            string
+	pending       freelru.Cache[ipblock.IPBlock, *atomic.Int32]
+	blocklist     freelru.Cache[ipblock.IPBlock, struct{}]
+	approval      freelru.Cache[uuid.UUID, *atomic.Int32]
+	usedNonce     *expiremap.ExpireMap[uint32, struct{}]
+	stepUpPending *expiremap.ExpireMap[stepUpKey, struct{}]
+	pendingTTL    time.Duration
+	stop          chan struct{}
+	closeOnce     sync.Once
 }
 
 // initLRU creates and initializes an LRU cache with the given parameters
@@ -139,16 +156,29 @@ func NewInstanceState(config Config) (*InstanceState, int64, int64, int64, error
 	}
 
 	usedNonce := initUsedNonce(stop, 41*time.Second)
+	stepUpPending := expiremap.NewExpireMap[stepUpKey, struct{}](hashStepUpKey)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(47 * time.Second):
+				stepUpPending.PurgeExpired()
+			}
+		}
+	}()
 
 	fp := sha256.Sum256(config.ed25519Key.Seed())
 
 	return &InstanceState{
-		fp:        hex.EncodeToString(fp[:]),
-		pending:   pending,
-		blocklist: blocklist,
-		approval:  approval,
-		usedNonce: usedNonce,
-		stop:      stop,
+		fp:            hex.EncodeToString(fp[:]),
+		pending:       pending,
+		blocklist:     blocklist,
+		approval:      approval,
+		usedNonce:     usedNonce,
+		stepUpPending: stepUpPending,
+		pendingTTL:    config.PendingTTL,
+		stop:          stop,
 	}, int64(pendingElems), int64(blocklistElems), int64(approvalElems), nil
 }
 
@@ -220,6 +250,28 @@ func (s *InstanceState) DecApproval(id uuid.UUID) bool {
 	return false
 }
 
+// HasApproval checks whether approval ID still has remaining uses without decrementing it.
+func (s *InstanceState) HasApproval(id uuid.UUID) bool {
+	counter, ok := s.approval.Get(id)
+	return ok && counter.Load() > 0
+}
+
+// MarkStepUpPending deduplicates pending-counter increments for repeated step-up
+// requests from the same active approval and target difficulty within PendingTTL.
+// Returns true if this is the first pending step-up for (id, difficulty).
+func (s *InstanceState) MarkStepUpPending(id uuid.UUID, difficulty int) bool {
+	if s.stepUpPending == nil {
+		return true
+	}
+	return s.stepUpPending.SetIfAbsent(stepUpKey{approvalID: id, difficulty: difficulty}, struct{}{}, s.pendingTTL)
+}
+
+// ContainsUsedNonce reports whether nonce has already been used without mutating the cache.
+func (s *InstanceState) ContainsUsedNonce(nonce uint32) bool {
+	_, ok := s.usedNonce.Get(nonce)
+	return ok
+}
+
 // InsertUsedNonce inserts a nonce into the usedNonce map.
 // Returns true if the nonce was inserted, false if it was already present.
 func (s *InstanceState) InsertUsedNonce(nonce uint32) bool {
@@ -227,5 +279,7 @@ func (s *InstanceState) InsertUsedNonce(nonce uint32) bool {
 }
 
 func (s *InstanceState) Close() {
-	close(s.stop)
+	s.closeOnce.Do(func() {
+		close(s.stop)
+	})
 }

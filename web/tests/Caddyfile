@@ -2,6 +2,7 @@
 	auto_https disable_redirects
 	cerberus {
 		difficulty 12
+		max_difficulty 14
 		max_pending 128
 		access_per_approval 8
 		block_ttl "24h"
@@ -23,8 +24,32 @@ https://localhost:9693 {
 		cerberus_endpoint
 	}
 
+	@cerberus_soft {
+		path /soft/*.iso
+		header User-Agent *Mozilla*
+	}
+
+	cerberus @cerberus_soft {
+		base_url "/.cerberus"
+		difficulty 8
+	}
+
+	@cerberus_var {
+		path /var-stepped/*.iso
+		header User-Agent *Mozilla*
+	}
+
+	vars @cerberus_var challenge_difficulty 10
+
+	cerberus @cerberus_var {
+		base_url "/.cerberus"
+		difficulty 8
+		difficulty_var challenge_difficulty
+	}
+
 	@cerberus {
 		path *.iso
+		not path /soft/* /var-stepped/*
 		header User-Agent *Mozilla*
 	}
 
@@ -33,7 +58,7 @@ https://localhost:9693 {
 	}
 
 	@except_cerberus_endpoint {
-		not path /.cerberus/*
+		not path /.cerberus/* *.iso
 	}
 
 	cerberus @except_cerberus_endpoint {
