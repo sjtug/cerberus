@@ -276,12 +276,18 @@ func parseStrictInt64(raw any) (int64, parsedIntStatus) {
 	}
 }
 
-func parseDifficultyVar(r *http.Request, varName string) (int64, parsedIntStatus) {
+func parseDifficultyVar(r *http.Request, varName string) (int, bool) {
 	if r == nil || varName == "" {
-		return 0, parsedAbsent
+		return 0, false
 	}
-	raw := caddyhttp.GetVar(r.Context(), varName)
-	return parseStrictInt64(raw)
+	n, status := parseStrictInt64(caddyhttp.GetVar(r.Context(), varName))
+	if status != parsedValid || n < 1 {
+		return 0, false
+	}
+	if n > core.MaxSupportedDifficulty {
+		return core.MaxSupportedDifficulty, true
+	}
+	return int(n), true
 }
 
 func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
@@ -295,13 +301,8 @@ func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
 		if m.Difficulty > 0 {
 			d = m.Difficulty
 		}
-		if vd, status := parseDifficultyVar(r, m.DifficultyVar); status == parsedValid && vd > 0 {
-			if vd > core.MaxSupportedDifficulty {
-				vd = core.MaxSupportedDifficulty
-			}
-			if int(vd) > d {
-				d = int(vd)
-			}
+		if vd, ok := parseDifficultyVar(r, m.DifficultyVar); ok && vd > d {
+			d = vd
 		}
 	}
 	if d > maxAllowed {
