@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -132,11 +133,13 @@ func calcSignature(challenge string, difficulty int, nonce uint32, ts int64, c *
 	}
 	payload := fmt.Sprintf("Challenge=%s,Difficulty=%d,Nonce=%d,TS=%d,IV=%s", challenge, difficulty, nonce, ts, IV2)
 	signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
-	return fmt.Sprintf("d%d.%s", difficulty, hex.EncodeToString(signature))
+	// Prefix with non-hex 's' so legacy plain-hex Ed25519 signatures ([0-9a-f]+)
+	// can never collide with stepped difficulty signatures.
+	return fmt.Sprintf("s%d.%s", difficulty, hex.EncodeToString(signature))
 }
 
 func parseSignatureDifficulty(sig string, defaultDifficulty, maxDifficulty int) (int, error) {
-	if !strings.HasPrefix(sig, "d") {
+	if !strings.HasPrefix(sig, "s") {
 		return defaultDifficulty, nil
 	}
 	dot := strings.IndexByte(sig, '.')
@@ -167,12 +170,30 @@ func parseDifficultyVar(r *http.Request, varName string) int {
 	case int32:
 		return int(v)
 	case int64:
+		if v > math.MaxInt {
+			return math.MaxInt
+		}
+		if v < 0 {
+			return 0
+		}
 		return int(v)
 	case uint:
-		return int(v) // #nosec G115 -- bounded by max_difficulty
+		if uint64(v) > math.MaxInt {
+			return math.MaxInt
+		}
+		return int(v) // #nosec G115 -- range checked above
 	case uint64:
-		return int(v) // #nosec G115 -- bounded by max_difficulty
+		if v > math.MaxInt {
+			return math.MaxInt
+		}
+		return int(v) // #nosec G115 -- range checked above
 	case float64:
+		if v >= float64(math.MaxInt) {
+			return math.MaxInt
+		}
+		if v < 0 {
+			return 0
+		}
 		return int(v)
 	case string:
 		n, err := strconv.Atoi(strings.TrimSpace(v))
@@ -188,7 +209,7 @@ func parseDifficultyVar(r *http.Request, varName string) int {
 func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
 	d := c.Difficulty
 	if m != nil {
-		if m.Difficulty > d {
+		if m.Difficulty > 0 {
 			d = m.Difficulty
 		}
 		if vd := parseDifficultyVar(r, m.DifficultyVar); vd > d {

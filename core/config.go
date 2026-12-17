@@ -153,7 +153,10 @@ func (c *Config) Validate() error {
 	if c.Difficulty < 1 {
 		return errors.New("difficulty must be at least 1")
 	}
-	if c.MaxDifficulty < c.Difficulty {
+	if c.MaxDifficulty < 0 {
+		return errors.New("max_difficulty must be non-negative")
+	}
+	if c.MaxDifficulty > 0 && c.MaxDifficulty < c.Difficulty {
 		return errors.New("max_difficulty must be at least difficulty")
 	}
 	if c.MaxPending < 1 {

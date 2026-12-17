@@ -14,7 +14,9 @@ import (
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/sjtug/cerberus/core"
+	"github.com/sjtug/cerberus/internal/ipblock"
 	"go.uber.org/zap"
 )
 
@@ -109,6 +111,22 @@ func TestResolveDifficultyPrecedenceAndClamp(t *testing.T) {
 	if got := resolveDifficulty(mkReq("not-a-number"), mw, inst); got != 4 {
 		t.Fatalf("invalid var got %d want 4", got)
 	}
+
+	// Explicit lower per-route difficulty overrides global difficulty, while
+	// difficulty_var can still escalate above it.
+	softerMW := &Middleware{
+		BaseURL:       "/.cerberus",
+		Difficulty:    1,
+		DifficultyVar: "cerberus_difficulty",
+		instance:      inst,
+		logger:        zap.NewNop(),
+	}
+	if got := resolveDifficulty(mkReq(nil), softerMW, inst); got != 1 {
+		t.Fatalf("explicit softer route difficulty got %d want 1", got)
+	}
+	if got := resolveDifficulty(mkReq("5"), softerMW, inst); got != 5 {
+		t.Fatalf("escalated var on softer route got %d want 5", got)
+	}
 }
 
 func TestSteppedDifficultyEndToEndAndDowngradeProtection(t *testing.T) {
@@ -149,13 +167,13 @@ func TestSteppedDifficultyEndToEndAndDowngradeProtection(t *testing.T) {
 	nonce := uint32(101)
 	ts := time.Now().Unix()
 	sig := calcSignature(chal, steppedDiff, nonce, ts, inst)
-	if !strings.HasPrefix(sig, "d3.") {
-		t.Fatalf("expected stepped signature prefix d3., got %q", sig)
+	if !strings.HasPrefix(sig, "s3.") {
+		t.Fatalf("expected stepped signature prefix s3., got %q", sig)
 	}
 	sol, resp := solvePoW(t, chal, steppedDiff, nonce, ts, sig)
 
-	// 2. Downgrade tamper attempt: rewriting prefix d3.<hex> -> d1.<hex> must fail 403.
-	tamperedSig := "d1." + strings.TrimPrefix(sig, "d3.")
+	// 2. Downgrade tamper attempt: rewriting prefix s3.<hex> -> s1.<hex> must fail 403.
+	tamperedSig := "s1." + strings.TrimPrefix(sig, "s3.")
 	form := url.Values{
 		"nonce":     {strconv.FormatUint(uint64(nonce+1), 10)},
 		"ts":        {strconv.FormatInt(ts, 10)},
@@ -225,7 +243,146 @@ func TestSteppedDifficultyEndToEndAndDowngradeProtection(t *testing.T) {
 		t.Fatalf("d=3 cookie at d=4 route header=%q want CHALLENGE", escRec.Header().Get(inst.HeaderName))
 	}
 	unescaped := html.UnescapeString(escRec.Body.String())
-	if !strings.Contains(unescaped, `"difficulty":4`) || !strings.Contains(unescaped, `"signature":"d4.`) {
-		t.Fatalf("expected stepped challenge at difficulty 4 with d4. signature in response body: %s", unescaped)
+	if !strings.Contains(unescaped, `"difficulty":4`) || !strings.Contains(unescaped, `"signature":"s4.`) {
+		t.Fatalf("expected stepped challenge at difficulty 4 with s4. signature in response body: %s", unescaped)
+	}
+}
+
+func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
+	// 1. Existing Config structs without MaxDifficulty validate cleanly.
+	legacyCfg := core.Config{
+		Difficulty:        4,
+		MaxPending:        10,
+		AccessPerApproval: 4,
+		MaxMemUsage:       1024,
+		PrefixCfg:         ipblock.Config{V4Prefix: 32, V6Prefix: 64},
+	}
+	if err := legacyCfg.Validate(); err != nil {
+		t.Fatalf("legacy config without MaxDifficulty should validate: %v", err)
+	}
+
+	// 2. Legacy plain-hex signatures (including those starting with hex digit 'd')
+	// must NEVER be misclassified as stepped difficulty signatures.
+	for _, hexSig := range []string{
+		"d0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"deadbeef00112233",
+		"0123456789abcdef",
+	} {
+		got, err := parseSignatureDifficulty(hexSig, 4, 12)
+		if err != nil || got != 4 {
+			t.Fatalf("parseSignatureDifficulty(%q) = (%d, %v), want (4, nil)", hexSig, got, err)
+		}
+	}
+
+	// 3. End-to-end default difficulty flow: find a nonce whose legacy hex signature
+	// starts with 'd' and prove /answer accepts it cleanly.
+	inst := newSteppedTestInstance(t, 1, 8)
+	ep := &Endpoint{instance: inst, logger: zap.NewNop()}
+	mw := &Middleware{
+		BaseURL:       "/.cerberus",
+		DifficultyVar: "challenge_difficulty",
+		instance:      inst,
+		logger:        zap.NewNop(),
+	}
+
+	mkReq := func(method, target string, body *strings.Reader, diffVar any) *http.Request {
+		var req *http.Request
+		if body != nil {
+			req = httptest.NewRequest(method, target, body)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		} else {
+			req = httptest.NewRequest(method, target, nil)
+		}
+		req.RemoteAddr = "198.51.100.99:12345"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Legacy")
+		req.Header.Set("Accept-Language", "en-US")
+		vars := map[string]any{caddyhttp.ClientIPVarKey: "198.51.100.99"}
+		if diffVar != nil {
+			vars["challenge_difficulty"] = diffVar
+		}
+		return req.WithContext(context.WithValue(req.Context(), caddyhttp.VarsCtxKey, vars))
+	}
+
+	probe := mkReq(http.MethodGet, "https://mirror.test/file.iso", nil, nil)
+	chal, err := challengeFor(probe, inst, inst.Difficulty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now().Unix()
+	var dNonce uint32
+	var dSig string
+	for n := uint32(1); n < 1000; n++ {
+		s := calcSignature(chal, inst.Difficulty, n, ts, inst)
+		if strings.HasPrefix(s, "d") {
+			dNonce = n
+			dSig = s
+			break
+		}
+	}
+	if dSig == "" {
+		t.Fatal("failed to find a legacy hex signature starting with 'd'")
+	}
+	if strings.Contains(dSig, ".") {
+		t.Fatalf("default difficulty signature must remain plain hex, got %q", dSig)
+	}
+	sol, resp := solvePoW(t, chal, inst.Difficulty, dNonce, ts, dSig)
+	form := url.Values{
+		"nonce":     {strconv.FormatUint(uint64(dNonce), 10)},
+		"ts":        {strconv.FormatInt(ts, 10)},
+		"signature": {dSig},
+		"solution":  {strconv.FormatUint(sol, 10)},
+		"response":  {resp},
+		"redir":     {"/file.iso"},
+	}
+	ansRec := httptest.NewRecorder()
+	if err := ep.ServeHTTP(ansRec, mkReq(http.MethodPost, "https://mirror.test/answer", strings.NewReader(form.Encode()), nil), nil); err != nil {
+		t.Fatal(err)
+	}
+	if ansRec.Code != http.StatusSeeOther {
+		t.Fatalf("legacy 'd'-prefixed hex signature got status=%d want 303", ansRec.Code)
+	}
+
+	// 4. Legacy v0.5.0 JWT cookie (missing "difficulty" claim) passes default route
+	// and steps up cleanly on escalated route without burning an approval.
+	approvalID := inst.IssueApproval(1)
+	legacyToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+		"challenge":   chal,
+		"response":    resp,
+		"approval_id": approvalID,
+		"iat":         time.Now().Unix(),
+		"nbf":         time.Now().Add(-time.Minute).Unix(),
+		"exp":         time.Now().Add(time.Hour).Unix(),
+	})
+	tokenStr, err := legacyToken.SignedString(inst.GetPrivateKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCookie := &http.Cookie{Name: inst.CookieName, Value: tokenStr}
+
+	nextOK := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+
+	// Hitting escalated route (d=3) re-challenges WITHOUT consuming the 1 approval.
+	escReq := mkReq(http.MethodGet, "https://mirror.test/file.iso", nil, "3")
+	escReq.AddCookie(legacyCookie)
+	escRec := httptest.NewRecorder()
+	if err := mw.ServeHTTP(escRec, escReq, nextOK); err != nil {
+		t.Fatal(err)
+	}
+	if escRec.Header().Get(inst.HeaderName) != "CHALLENGE" {
+		t.Fatalf("legacy cookie on escalated route header=%q want CHALLENGE", escRec.Header().Get(inst.HeaderName))
+	}
+
+	// Same legacy cookie still has its 1 approval intact and passes the default route.
+	defReq := mkReq(http.MethodGet, "https://mirror.test/file.iso", nil, nil)
+	defReq.AddCookie(legacyCookie)
+	defRec := httptest.NewRecorder()
+	if err := mw.ServeHTTP(defRec, defReq, nextOK); err != nil {
+		t.Fatal(err)
+	}
+	if defRec.Code != http.StatusOK || defRec.Header().Get(inst.HeaderName) != "PASS" {
+		t.Fatalf("legacy cookie on default route status=%d hdr=%q want 200 PASS", defRec.Code, defRec.Header().Get(inst.HeaderName))
 	}
 }

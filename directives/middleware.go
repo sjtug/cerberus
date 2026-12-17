@@ -25,10 +25,10 @@ type Middleware struct {
 	BaseURL string `json:"base_url,omitempty"`
 	// If true, the middleware will not perform any challenge. It will only block known bad IPs.
 	BlockOnly bool `json:"block_only,omitempty"`
-	// Optional per-route challenge difficulty floor (overrides global difficulty when larger).
+	// Optional per-route challenge difficulty override (uses global difficulty when 0).
 	Difficulty int `json:"difficulty,omitempty"`
-	// Optional Caddy request variable name (e.g. "cerberus_difficulty") supplying an
-	// escalated challenge difficulty for this request.
+	// Optional Caddy request variable name (e.g. "challenge_difficulty") supplying an
+	// escalated challenge difficulty for this request (cannot downgrade below route/global difficulty).
 	DifficultyVar string `json:"difficulty_var,omitempty"`
 
 	instance *core.Instance
