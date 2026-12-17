@@ -26,19 +26,31 @@ type Endpoint struct {
 	logger   *zap.Logger
 }
 
+// checkAnswer verifies that hex-encoded 256-bit hash s has at least 2*difficulty
+// leading zero bits (big-endian), matching compute_mask_cerberus in pow/src/lib.rs
+// and computeMask in web/js/blake3.js for all difficulty in 1..MaxSupportedDifficulty.
 func checkAnswer(s string, difficulty int) bool {
+	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty {
+		return false
+	}
 	nibbles := difficulty / 2
 	remaining := difficulty % 2
-
-	if !strings.HasPrefix(s, strings.Repeat("0", nibbles)) {
+	if len(s) < nibbles+remaining {
 		return false
+	}
+
+	for i := 0; i < nibbles; i++ {
+		if s[i] != '0' {
+			return false
+		}
 	}
 
 	if remaining == 0 {
 		return true
 	}
 
-	return s[nibbles] < '8'
+	// Odd difficulty requires 2 additional leading zero bits in the next hex nibble (00xx -> '0'..'3').
+	return s[nibbles] >= '0' && s[nibbles] < '4'
 }
 
 func normalizeRedirect(redir string) (string, error) {
@@ -84,7 +96,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return respondFailure(w, r, &c.Config, "nonce is not an integer", "nonce_invalid", false, http.StatusBadRequest, ".")
 	}
 	nonce := uint32(nonce64)
-	if !c.InsertUsedNonce(nonce) {
+	if c.ContainsUsedNonce(nonce) {
 		e.logger.Info("nonce already used", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "nonce_already_used"), zap.Int("status", http.StatusBadRequest))...)
 		return respondFailure(w, r, &c.Config, "nonce already used", "nonce_already_used", false, http.StatusBadRequest, ".")
 	}
@@ -100,7 +112,8 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return respondFailure(w, r, &c.Config, "ts is not a integer", "ts_invalid", false, http.StatusBadRequest, ".")
 	}
 	now := time.Now().Unix()
-	if ts < now-int64(core.NonceTTL) || ts > now {
+	nonceTTLSeconds := int64(core.NonceTTL / time.Second)
+	if ts < now-nonceTTLSeconds || ts > now {
 		e.logger.Info("invalid ts", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "ts_out_of_range"), zap.Int("status", http.StatusBadRequest), zap.Int64("ts", ts), zap.Int64("now", now))...)
 		return respondFailure(w, r, &c.Config, "invalid ts", "ts_out_of_range", false, http.StatusBadRequest, ".")
 	}
@@ -125,16 +138,33 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	response := r.FormValue("response")
 	redir := r.FormValue("redir")
 
-	challenge, err := challengeFor(r, c)
+	difficulty, isStepped, err := parseSignatureWireFormat(signature, c.Difficulty, c.MaxDifficulty)
+	if err != nil {
+		logDebug(e.logger, r, &c.Config, "invalid difficulty signature", zap.String("action", "fail"), zap.String("reason", "signature_mismatch"), zap.Int("status", http.StatusForbidden), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "signature mismatch", "signature_mismatch", false, http.StatusForbidden, ".")
+	}
+
+	challenge, err := challengeFor(r, c, difficulty)
 	if err != nil {
 		e.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
-	expectedSignature := calcSignature(challenge, nonce, ts, c)
-	if signature != expectedSignature {
+	var expectedSignature string
+	if isStepped {
+		expectedSignature = calcSteppedSignature(challenge, difficulty, nonce, ts, c)
+	} else {
+		expectedSignature = calcLegacySignature(challenge, nonce, ts, c)
+	}
+	if subtle.ConstantTimeCompare([]byte(signature), []byte(expectedSignature)) != 1 {
 		logDebug(e.logger, r, &c.Config, "signature mismatch", zap.String("action", "fail"), zap.String("reason", "signature_mismatch"), zap.Int("status", http.StatusForbidden), zap.String("expected", expectedSignature), zap.String("actual", signature))
 		return respondFailure(w, r, &c.Config, "signature mismatch", "signature_mismatch", false, http.StatusForbidden, ".")
+	}
+
+	// Commit nonce only after timestamp and Ed25519 signature are verified.
+	if !c.InsertUsedNonce(nonce) {
+		e.logger.Info("nonce already used", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "nonce_already_used"), zap.Int("status", http.StatusBadRequest))...)
+		return respondFailure(w, r, &c.Config, "nonce already used", "nonce_already_used", false, http.StatusBadRequest, ".")
 	}
 
 	saltStr, err := blake3sum(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature))
@@ -149,9 +179,9 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	if !checkAnswer(response, c.Difficulty) {
+	if !checkAnswer(response, difficulty) {
 		clearCookie(w, c.CookieName)
-		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", c.Difficulty))...)
+		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", difficulty))...)
 		return respondFailure(w, r, &c.Config, "wrong response", "wrong_response", false, http.StatusForbidden, ".")
 	}
 
@@ -165,6 +195,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	approvalID := c.IssueApproval(c.AccessPerApproval)
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   challenge,
+		"difficulty":  difficulty,
 		"response":    response,
 		"approval_id": approvalID,
 		"iat":         time.Now().Unix(),
@@ -186,7 +217,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	logDebug(e.logger, r, &c.Config, "user passed the challenge", zap.String("action", "pass"))
+	logDebug(e.logger, r, &c.Config, "user passed the challenge", zap.String("action", "pass"), zap.Int("difficulty", difficulty))
 
 	ipBlockRaw := caddyhttp.GetVar(r.Context(), core.VarIPBlock)
 	if ipBlockRaw != nil {

@@ -80,4 +80,29 @@ test.describe(() => {
     await answerResponse;
     await expect(page.getByText('Server returned an error that we cannot handle.')).toBeVisible();
   });
+
+  test('must support stepped difficulty, monotone pass-through, and step-up cookie retention', async ({ page }) => {
+    // 1. Solve variable-escalated stepped route (/var-stepped/foo.iso -> difficulty 10 via difficulty_var).
+    const varAnswer = waitForAnswer(page, 303);
+    const varResp = await page.goto('/var-stepped/foo.iso', { waitUntil: 'commit' });
+    expect(varResp?.headers()['x-cerberus-status']).toBe('CHALLENGE');
+    await expect(page.getByText('Difficulty:')).toHaveText(/Difficulty: 10,/);
+    await varAnswer;
+    await expect(page.getByText('Hello, foo.iso!')).toBeVisible();
+
+    // 2. Monotone pass-through: d=10 approval immediately satisfies the softer d=8 route (/soft/foo.iso).
+    const softResp = await page.goto('/soft/foo.iso');
+    expect(softResp?.headers()['x-cerberus-status']).toBe('PASS');
+    await expect(page.getByText('Hello, foo.iso!')).toBeVisible();
+
+    // 3. Step-up to baseline d=12 route (/foo.iso): challenges at difficulty 12 WITHOUT deleting the d=10 cookie.
+    const stepResp = await page.goto('/foo.iso', { waitUntil: 'commit' });
+    expect(stepResp?.headers()['x-cerberus-status']).toBe('CHALLENGE');
+    await expect(page.getByText('Difficulty:')).toHaveText(/Difficulty: 12,/);
+
+    // Abandoning the d=12 step-up and returning to /soft/foo.iso still passes with the preserved d=10 cookie.
+    const returnResp = await page.goto('/soft/foo.iso');
+    expect(returnResp?.headers()['x-cerberus-status']).toBe('PASS');
+    await expect(page.getByText('Hello, foo.iso!')).toBeVisible();
+  });
 });
