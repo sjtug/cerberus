@@ -25,12 +25,17 @@ type Middleware struct {
 	BaseURL string `json:"base_url,omitempty"`
 	// If true, the middleware will not perform any challenge. It will only block known bad IPs.
 	BlockOnly bool `json:"block_only,omitempty"`
+	// Optional per-route challenge difficulty floor (overrides global difficulty when larger).
+	Difficulty int `json:"difficulty,omitempty"`
+	// Optional Caddy request variable name (e.g. "cerberus_difficulty") supplying an
+	// escalated challenge difficulty for this request.
+	DifficultyVar string `json:"difficulty_var,omitempty"`
 
 	instance *core.Instance
 	logger   *zap.Logger
 }
 
-func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
+func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request, difficulty int) error {
 	c := m.instance
 
 	// Make sure the response is not cached so that users always see the latest challenge.
@@ -63,7 +68,7 @@ func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
 
 	clearCookie(w, c.CookieName)
 
-	challenge, err := challengeFor(r, c)
+	challenge, err := challengeFor(r, c, difficulty)
 	if err != nil {
 		m.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
@@ -71,10 +76,10 @@ func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request) error {
 
 	nonce := randpool.ReadUint32()
 	ts := time.Now().Unix()
-	signature := calcSignature(challenge, nonce, ts, c)
+	signature := calcSignature(challenge, difficulty, nonce, ts, c)
 
 	w.Header().Set(c.HeaderName, "CHALLENGE")
-	return renderTemplate(w, r, &c.Config, m.BaseURL, i18n.T(r.Context(), "challenge.title"), web.Challenge(challenge, c.Difficulty, nonce, ts, signature))
+	return renderTemplate(w, r, &c.Config, m.BaseURL, i18n.T(r.Context(), "challenge.title"), web.Challenge(challenge, difficulty, nonce, ts, signature))
 }
 
 func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
@@ -110,16 +115,18 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return next.ServeHTTP(w, r)
 	}
 
+	requiredDifficulty := resolveDifficulty(r, m, c)
+
 	// Get the "cerberus-auth" cookie
 	cookie, err := r.Cookie(c.CookieName)
 	if err != nil {
 		logDebug(m.logger, r, &c.Config, "cookie not found", zap.Error(err))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	if err := validateCookie(cookie); err != nil {
 		logDebug(m.logger, r, &c.Config, "invalid cookie", zap.Error(err))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	token, err := jwt.ParseWithClaims(cookie.Value, jwt.MapClaims{}, func(_ *jwt.Token) (interface{}, error) {
@@ -131,39 +138,48 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 
 	if err := validateToken(token); err != nil {
 		logDebug(m.logger, r, &c.Config, "invalid token", zap.Error(err))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
-	// Metadata structure correct. Now we need to check the approval.
+	// Metadata structure correct. Check difficulty before consuming an approval.
 	claims := token.Claims.(jwt.MapClaims)
 
-	// First we check approval state.
+	tokenDifficulty := claimDifficulty(claims, c.Difficulty)
+	if tokenDifficulty < requiredDifficulty {
+		logDebug(m.logger, r, &c.Config, "token difficulty below required",
+			zap.Int("token_difficulty", tokenDifficulty),
+			zap.Int("required_difficulty", requiredDifficulty),
+		)
+		return m.invokeAuth(w, r, requiredDifficulty)
+	}
+
+	// Now check approval state.
 	approvalIDRaw, ok := claims["approval_id"].(string)
 	if !ok {
 		logDebug(m.logger, r, &c.Config, "token does not contain valid approval_id claim")
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	approvalID, err := uuid.Parse(approvalIDRaw)
 	if err != nil {
 		logDebug(m.logger, r, &c.Config, "invalid approval_id", zap.String("approval_id", approvalIDRaw), zap.Error(err))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	approved := c.DecApproval(approvalID)
 	if !approved {
 		logDebug(m.logger, r, &c.Config, "approval not found", zap.String("approval_id", approvalIDRaw))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	// Then we check user fingerprint matches the challenge to prevent cookie reuse.
 	challenge, ok := claims["challenge"].(string)
 	if !ok {
 		logDebug(m.logger, r, &c.Config, "token does not contain valid challenge claim")
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
-	expected, err := challengeFor(r, c)
+	expected, err := challengeFor(r, c, tokenDifficulty)
 	if err != nil {
 		m.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
@@ -171,7 +187,7 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 
 	if challenge != expected {
 		logDebug(m.logger, r, &c.Config, "challenge mismatch", zap.String("expected", expected), zap.String("actual", challenge))
-		return m.invokeAuth(w, r)
+		return m.invokeAuth(w, r, requiredDifficulty)
 	}
 
 	// OK: Continue to the next handler
@@ -200,6 +216,9 @@ func (m *Middleware) Provision(ctx caddy.Context) error {
 func (m *Middleware) Validate() error {
 	if m.BaseURL == "" {
 		return fmt.Errorf("base_url is required")
+	}
+	if m.Difficulty < 0 {
+		return fmt.Errorf("difficulty must be non-negative")
 	}
 	return nil
 }

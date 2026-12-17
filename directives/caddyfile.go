@@ -26,6 +26,15 @@ func (c *App) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("difficulty must be an integer")
 			}
 			c.Difficulty = difficulty
+		case "max_difficulty":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			maxDifficulty, ok := d.ScalarVal().(int)
+			if !ok {
+				return d.Errf("max_difficulty must be an integer")
+			}
+			c.MaxDifficulty = maxDifficulty
 		case "drop":
 			if !d.NextArg() {
 				c.Drop = true
@@ -220,6 +229,24 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("block_only must be a boolean")
 			}
 			m.BlockOnly = blockOnly
+		case "difficulty":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			difficulty, ok := d.ScalarVal().(int)
+			if !ok {
+				return d.Errf("difficulty must be an integer")
+			}
+			m.Difficulty = difficulty
+		case "difficulty_var":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			difficultyVar, ok := d.ScalarVal().(string)
+			if !ok {
+				return d.Errf("difficulty_var must be a string")
+			}
+			m.DifficultyVar = difficultyVar
 		default:
 			return d.Errf("unknown subdirective '%s'", d.Val())
 		}

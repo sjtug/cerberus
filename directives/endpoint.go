@@ -38,7 +38,7 @@ func checkAnswer(s string, difficulty int) bool {
 		return true
 	}
 
-	return s[nibbles] < '8'
+	return len(s) > nibbles && s[nibbles] >= '0' && s[nibbles] < '8'
 }
 
 func normalizeRedirect(redir string) (string, error) {
@@ -125,14 +125,20 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	response := r.FormValue("response")
 	redir := r.FormValue("redir")
 
-	challenge, err := challengeFor(r, c)
+	difficulty, err := parseSignatureDifficulty(signature, c.Difficulty, c.MaxDifficulty)
+	if err != nil {
+		logDebug(e.logger, r, &c.Config, "invalid difficulty signature", zap.String("action", "fail"), zap.String("reason", "signature_mismatch"), zap.Int("status", http.StatusForbidden), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "signature mismatch", "signature_mismatch", false, http.StatusForbidden, ".")
+	}
+
+	challenge, err := challengeFor(r, c, difficulty)
 	if err != nil {
 		e.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
-	expectedSignature := calcSignature(challenge, nonce, ts, c)
-	if signature != expectedSignature {
+	expectedSignature := calcSignature(challenge, difficulty, nonce, ts, c)
+	if subtle.ConstantTimeCompare([]byte(signature), []byte(expectedSignature)) != 1 {
 		logDebug(e.logger, r, &c.Config, "signature mismatch", zap.String("action", "fail"), zap.String("reason", "signature_mismatch"), zap.Int("status", http.StatusForbidden), zap.String("expected", expectedSignature), zap.String("actual", signature))
 		return respondFailure(w, r, &c.Config, "signature mismatch", "signature_mismatch", false, http.StatusForbidden, ".")
 	}
@@ -149,9 +155,9 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	if !checkAnswer(response, c.Difficulty) {
+	if !checkAnswer(response, difficulty) {
 		clearCookie(w, c.CookieName)
-		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", c.Difficulty))...)
+		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", difficulty))...)
 		return respondFailure(w, r, &c.Config, "wrong response", "wrong_response", false, http.StatusForbidden, ".")
 	}
 
@@ -165,6 +171,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	approvalID := c.IssueApproval(c.AccessPerApproval)
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   challenge,
+		"difficulty":  difficulty,
 		"response":    response,
 		"approval_id": approvalID,
 		"iat":         time.Now().Unix(),
@@ -186,7 +193,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		SameSite: http.SameSiteLaxMode,
 	})
 
-	logDebug(e.logger, r, &c.Config, "user passed the challenge", zap.String("action", "pass"))
+	logDebug(e.logger, r, &c.Config, "user passed the challenge", zap.String("action", "pass"), zap.Int("difficulty", difficulty))
 
 	ipBlockRaw := caddyhttp.GetVar(r.Context(), core.VarIPBlock)
 	if ipBlockRaw != nil {

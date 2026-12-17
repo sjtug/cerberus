@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/a-h/templ"
@@ -107,7 +109,7 @@ func blake3Prf(prefix string, nonce uint64) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func challengeFor(r *http.Request, c *core.Instance) (string, error) {
+func challengeFor(r *http.Request, c *core.Instance, difficulty int) (string, error) {
 	fp := c.GetFingerprint()
 
 	payload := fmt.Sprintf("Accept-Language=%s,X-Real-IP=%s,User-Agent=%s,Fingerprint=%s,Difficulty=%d,IV=%s",
@@ -115,18 +117,113 @@ func challengeFor(r *http.Request, c *core.Instance) (string, error) {
 		getClientIP(r),
 		r.Header.Get("User-Agent"),
 		fp,
-		c.Difficulty,
+		difficulty,
 		IV1,
 	)
 
 	return blake3sum(payload)
 }
 
-func calcSignature(challenge string, nonce uint32, ts int64, c *core.Instance) string {
-	payload := fmt.Sprintf("Challenge=%s,Nonce=%d,TS=%d,IV=%s", challenge, nonce, ts, IV2)
-
+func calcSignature(challenge string, difficulty int, nonce uint32, ts int64, c *core.Instance) string {
+	if difficulty == c.Difficulty {
+		payload := fmt.Sprintf("Challenge=%s,Nonce=%d,TS=%d,IV=%s", challenge, nonce, ts, IV2)
+		signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
+		return hex.EncodeToString(signature)
+	}
+	payload := fmt.Sprintf("Challenge=%s,Difficulty=%d,Nonce=%d,TS=%d,IV=%s", challenge, difficulty, nonce, ts, IV2)
 	signature := ed25519.Sign(c.GetPrivateKey(), []byte(payload))
-	return hex.EncodeToString(signature)
+	return fmt.Sprintf("d%d.%s", difficulty, hex.EncodeToString(signature))
+}
+
+func parseSignatureDifficulty(sig string, defaultDifficulty, maxDifficulty int) (int, error) {
+	if !strings.HasPrefix(sig, "d") {
+		return defaultDifficulty, nil
+	}
+	dot := strings.IndexByte(sig, '.')
+	if dot <= 1 || dot == len(sig)-1 {
+		return 0, errors.New("malformed stepped difficulty signature")
+	}
+	d, err := strconv.Atoi(sig[1:dot])
+	if err != nil || d < 1 {
+		return 0, errors.New("invalid stepped difficulty in signature")
+	}
+	if maxDifficulty > 0 && d > maxDifficulty {
+		return 0, errors.New("stepped difficulty exceeds max_difficulty")
+	}
+	return d, nil
+}
+
+func parseDifficultyVar(r *http.Request, varName string) int {
+	if r == nil || varName == "" {
+		return 0
+	}
+	raw := caddyhttp.GetVar(r.Context(), varName)
+	if raw == nil {
+		return 0
+	}
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case uint:
+		return int(v) // #nosec G115 -- bounded by max_difficulty
+	case uint64:
+		return int(v) // #nosec G115 -- bounded by max_difficulty
+	case float64:
+		return int(v)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0
+		}
+		return n
+	default:
+		return 0
+	}
+}
+
+func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
+	d := c.Difficulty
+	if m != nil {
+		if m.Difficulty > d {
+			d = m.Difficulty
+		}
+		if vd := parseDifficultyVar(r, m.DifficultyVar); vd > d {
+			d = vd
+		}
+	}
+	if c.MaxDifficulty > 0 && d > c.MaxDifficulty {
+		d = c.MaxDifficulty
+	}
+	if d < 1 {
+		d = 1
+	}
+	return d
+}
+
+func claimDifficulty(claims jwt.MapClaims, fallback int) int {
+	raw, ok := claims["difficulty"]
+	if !ok || raw == nil {
+		return fallback
+	}
+	switch v := raw.(type) {
+	case float64:
+		if int(v) >= 1 {
+			return int(v)
+		}
+	case int:
+		if v >= 1 {
+			return v
+		}
+	case int64:
+		if int(v) >= 1 {
+			return int(v)
+		}
+	}
+	return fallback
 }
 
 func getClientIP(r *http.Request) string {

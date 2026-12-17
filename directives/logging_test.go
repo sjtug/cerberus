@@ -501,11 +501,11 @@ func TestEndpointAnswerFailureLogsRequestIDAndMetadata(t *testing.T) {
 		probeReq, _ := newCaddyTestRequest(http.MethodPost, "https://mirror.example.edu.cn/answer", "192.0.2.41", nil)
 		probeReq.Header.Set("User-Agent", "TestClient/1.0")
 		probeReq.Header.Set("Accept-Language", "en")
-		challenge, err := challengeFor(probeReq, inst)
+		challenge, err := challengeFor(probeReq, inst, inst.Difficulty)
 		if err != nil {
 			t.Fatalf("challengeFor failed: %v", err)
 		}
-		sig := calcSignature(challenge, nonce, ts, inst)
+		sig := calcSignature(challenge, inst.Difficulty, nonce, ts, inst)
 
 		form := url.Values{
 			"nonce":     {strconv.FormatUint(uint64(nonce), 10)},

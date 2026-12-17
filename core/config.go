@@ -18,6 +18,7 @@ const (
 	DefaultCookieName        = "cerberus-auth"
 	DefaultHeaderName        = "X-Cerberus-Status"
 	DefaultDifficulty        = 4
+	DefaultMaxDifficulty     = 12
 	DefaultMaxPending        = 128
 	DefaultAccessPerApproval = 8
 	DefaultBlockTTL          = time.Hour * 24 // 1 day
@@ -33,6 +34,8 @@ const (
 type Config struct {
 	// Challenge difficulty (number of leading zeroes in the hash).
 	Difficulty int `json:"difficulty,omitempty"`
+	// Upper bound on per-route or request-variable escalated challenge difficulty.
+	MaxDifficulty int `json:"max_difficulty,omitempty"`
 	// When set to true, the handler will drop the connection instead of returning a 403 if the IP is blocked.
 	Drop bool `json:"drop,omitempty"`
 	// Ed25519 signing key file path. If not provided, a new key will be generated.
@@ -73,6 +76,12 @@ type Config struct {
 func (c *Config) Provision(logger *zap.Logger) error {
 	if c.Difficulty == 0 {
 		c.Difficulty = DefaultDifficulty
+	}
+	if c.MaxDifficulty == 0 {
+		c.MaxDifficulty = DefaultMaxDifficulty
+		if c.Difficulty > c.MaxDifficulty {
+			c.MaxDifficulty = c.Difficulty
+		}
 	}
 	if c.MaxPending == 0 {
 		c.MaxPending = DefaultMaxPending
@@ -143,6 +152,9 @@ func (c *Config) Provision(logger *zap.Logger) error {
 func (c *Config) Validate() error {
 	if c.Difficulty < 1 {
 		return errors.New("difficulty must be at least 1")
+	}
+	if c.MaxDifficulty < c.Difficulty {
+		return errors.New("max_difficulty must be at least difficulty")
 	}
 	if c.MaxPending < 1 {
 		return errors.New("max_pending must be at least 1")
