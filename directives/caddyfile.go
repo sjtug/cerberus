@@ -1,6 +1,7 @@
 package directives
 
 import (
+	"math"
 	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig"
@@ -35,6 +36,19 @@ func (c *App) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("max_difficulty must be an integer")
 			}
 			c.MaxDifficulty = maxDifficulty
+		case "escalate_after":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			if d.Val() == "off" {
+				c.EscalateAfter = -1
+				continue
+			}
+			escalateAfter, ok := d.ScalarVal().(int)
+			if !ok || escalateAfter < 1 {
+				return d.Errf("escalate_after must be a positive integer or 'off'")
+			}
+			c.EscalateAfter = escalateAfter
 		case "drop":
 			if !d.NextArg() {
 				c.Drop = true
@@ -247,6 +261,15 @@ func (m *Middleware) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Errf("difficulty_var must be a string")
 			}
 			m.DifficultyVar = difficultyVar
+		case "access_per_approval":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			accessPerApproval, ok := d.ScalarVal().(int)
+			if !ok || accessPerApproval < 1 || accessPerApproval > math.MaxInt32 {
+				return d.Errf("access_per_approval must be a positive integer")
+			}
+			m.AccessPerApproval = int32(accessPerApproval) // #nosec G115 -- range checked above
 		default:
 			return d.Errf("unknown subdirective '%s'", d.Val())
 		}

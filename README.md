@@ -66,6 +66,19 @@ A challenge expires after 5 minutes, so keep `max_difficulty` low enough for slo
 - **Monotone cookies & step-up**: solved JWT cookies carry their verified `"difficulty"` claim (`token.difficulty >= required` passes automatically). Stepping up a valid lower-tier cookie preserves that browser cookie and avoids burning approvals until the stronger proof succeeds.
 - **Rolling upgrades**: HashWX challenges are not compatible with the BLAKE3 challenges of v0.6.0 and earlier. Upgrade all nodes sharing a signing key together; challenges in flight during the switch fail and have to be solved again.
 
+### Escalating Difficulty
+
+A solver that answers every challenge is never blocked, so Cerberus makes challenges harder for IP blocks that solve many of them. Once an IP block has solved `escalate_after` challenges (default `2048`), its new challenges need one more bit, and another one for each further doubling, up to `max_difficulty`. The count halves every hour.
+
+- The default leaves an IP block alone up to roughly 1,400 solves, or 11,000 protected requests, per hour. Raise it if many users share an IP block, for example behind a large NAT or with a short `prefix_cfg`.
+- Escalation only affects new challenges. Approvals already earned stay valid.
+- `max_difficulty` limits the effect: with the default range of 16 to 20 bits, a dedicated solver gets 16 times fewer solves.
+- `escalate_after off` disables it.
+
+### Requests per Approval
+
+`access_per_approval` can be set globally and per `cerberus` route. Each request spends 1/`access_per_approval` of an approval, so one approval allows 8 requests on a route with `access_per_approval 8`, 2 on a route with `access_per_approval 2`, or a mix of both. Keep it at 8 or more on routes where clients use parallel or resumable downloads.
+
 ### Site requirements
 
 - **Serve over HTTPS.** Safari 27 disables JIT compilation on plain `http://` pages, which makes solving many times slower.

@@ -22,7 +22,14 @@ const (
 	PendingItemCost     = FreeLRUInternalCost + int64(unsafe.Sizeof(ipblock.IPBlock{})) + int64(unsafe.Sizeof(&atomic.Int32{})) + int64(unsafe.Sizeof(atomic.Int32{}))
 	BlocklistItemCost   = FreeLRUInternalCost + int64(unsafe.Sizeof(ipblock.IPBlock{}))
 	ApprovalItemCost    = FreeLRUInternalCost + int64(unsafe.Sizeof(uuid.UUID{})) + int64(unsafe.Sizeof(&atomic.Int32{})) + int64(unsafe.Sizeof(atomic.Int32{}))
+	SolvesItemCost      = FreeLRUInternalCost + int64(unsafe.Sizeof(ipblock.IPBlock{})) + int64(unsafe.Sizeof(&solveCounter{})) + int64(unsafe.Sizeof(solveCounter{}))
 )
+
+// approvalBudget is what one approval can spend; a request costs a share of it set by its route.
+const approvalBudget = 1 << 30
+
+// An idle solve counter has decayed to almost nothing by then.
+const solvesTTL = 12 * SolveHalfLife
 
 func hashIPBlock(ip ipblock.IPBlock) uint32 {
 	data := ip.ToUint64()
@@ -57,6 +64,7 @@ type InstanceState struct {
 	pending       freelru.Cache[ipblock.IPBlock, *atomic.Int32]
 	blocklist     freelru.Cache[ipblock.IPBlock, struct{}]
 	approval      freelru.Cache[uuid.UUID, *atomic.Int32]
+	solves        freelru.Cache[ipblock.IPBlock, *solveCounter]
 	usedNonce     *expiremap.ExpireMap[uint32, struct{}]
 	stepUpPending *expiremap.ExpireMap[stepUpKey, struct{}]
 	pendingTTL    time.Duration
@@ -117,7 +125,8 @@ func NewInstanceState(config Config) (*InstanceState, int64, int64, int64, error
 
 	pendingMaxMemUsage := config.MaxMemUsage / 10
 	blocklistMaxMemUsage := config.MaxMemUsage / 10
-	approvalMaxMemUsage := config.MaxMemUsage * 4 / 5
+	approvalMaxMemUsage := config.MaxMemUsage * 7 / 10
+	solvesMaxMemUsage := config.MaxMemUsage / 10
 
 	pendingElems := uint32(pendingMaxMemUsage / PendingItemCost) // #nosec G115 we trust config input
 	pending, err := initLRU[ipblock.IPBlock, *atomic.Int32](
@@ -155,6 +164,17 @@ func NewInstanceState(config Config) (*InstanceState, int64, int64, int64, error
 		return nil, 0, 0, 0, err
 	}
 
+	solves, err := initLRU[ipblock.IPBlock, *solveCounter](
+		uint32(solvesMaxMemUsage/SolvesItemCost), // #nosec G115 we trust config input
+		hashIPBlock,
+		solvesTTL,
+		stop,
+		59*time.Second,
+	)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+
 	usedNonce := initUsedNonce(stop, 41*time.Second)
 	stepUpPending := expiremap.NewExpireMap[stepUpKey, struct{}](hashStepUpKey)
 	go func() {
@@ -175,6 +195,7 @@ func NewInstanceState(config Config) (*InstanceState, int64, int64, int64, error
 		pending:       pending,
 		blocklist:     blocklist,
 		approval:      approval,
+		solves:        solves,
 		usedNonce:     usedNonce,
 		stepUpPending: stepUpPending,
 		pendingTTL:    config.PendingTTL,
@@ -225,29 +246,56 @@ func (s *InstanceState) ContainsBlocklist(ip ipblock.IPBlock) bool {
 	return ok
 }
 
+// AddSolve counts a solved challenge towards the escalation of ip.
+func (s *InstanceState) AddSolve(ip ipblock.IPBlock) {
+	now := time.Now()
+	if counter, ok := s.solves.GetAndRefresh(ip, solvesTTL); ok {
+		counter.add(1, now)
+		return
+	}
+	s.solves.Add(ip, &solveCounter{count: 1, last: now})
+}
+
+// Escalation returns the extra difficulty for new challenges of ip.
+func (s *InstanceState) Escalation(ip ipblock.IPBlock, after int) int {
+	counter, ok := s.solves.Get(ip)
+	if !ok {
+		return 0
+	}
+	return escalationBits(counter.add(0, time.Now()), after)
+}
+
 // IssueApproval issues a new approval ID and returns it
-func (s *InstanceState) IssueApproval(n int32) uuid.UUID {
+func (s *InstanceState) IssueApproval() uuid.UUID {
 	id := uuid.New()
 
-	var counter atomic.Int32
-	counter.Store(n)
+	var budget atomic.Int32
+	budget.Store(approvalBudget)
 
-	s.approval.Add(id, &counter)
+	s.approval.Add(id, &budget)
 	return id
 }
 
-// DecApproval decrements the counter of the approval ID and returns whether the ID is still valid
-func (s *InstanceState) DecApproval(id uuid.UUID) bool {
-	counter, ok := s.approval.Get(id)
-	if ok {
-		count := counter.Add(-1)
-		if count < 0 {
+// UseApproval spends 1/accesses of the approval and returns whether the request is allowed.
+// The last request may overspend, so an approval never allows more than accesses such requests
+// and partly spent approvals stay useful on costlier routes.
+func (s *InstanceState) UseApproval(id uuid.UUID, accesses int32) bool {
+	budget, ok := s.approval.Get(id)
+	if !ok {
+		return false
+	}
+	accesses = max(accesses, 1)
+	cost := (approvalBudget-1)/accesses + 1
+	for {
+		left := budget.Load()
+		if left <= 0 {
 			s.approval.Remove(id)
 			return false
 		}
-		return true
+		if budget.CompareAndSwap(left, max(left-cost, 0)) {
+			return true
+		}
 	}
-	return false
 }
 
 // HasApproval checks whether approval ID still has remaining uses without decrementing it.

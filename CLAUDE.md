@@ -88,8 +88,9 @@ devenv tasks run go:lint
    - User solves PoW challenge → submits to Endpoint
    - Endpoint validates solution → issues approval ID → signs JWT cookie
 4. **IP Blocking**: Tracks pending challenges per IP prefix block; blocks if exceeds `max_pending` threshold
-5. **Nonce Reuse Prevention**: Tracks used nonces in expiring map with TTL
-6. **Frontend Architecture**:
+5. **Escalating Difficulty**: `core/solves.go` keeps a decaying solve count per IP block; new challenges gain a bit per doubling past `escalate_after`. Existing approvals must stay valid when it rises
+6. **Nonce Reuse Prevention**: Tracks used nonces in expiring map with TTL
+7. **Frontend Architecture**:
    - Server renders initial HTML with templ templates containing challenge parameters
    - JavaScript detects WebAssembly support and starts PoW computation in Web Worker
    - Progress updates shown via UI callbacks from worker
