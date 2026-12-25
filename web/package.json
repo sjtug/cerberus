@@ -21,7 +21,7 @@
     "@tailwindcss/vite": "^4.3.0",
     "@types/node": "^24.12.4",
     "sharp": "^0.35.4",
-    "vite": "^8.0.12",
+    "vite": "^8.4.5",
     "vite-plugin-image-optimizer": "^2.0.3"
   }
 }
