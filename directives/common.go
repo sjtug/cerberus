@@ -457,7 +457,8 @@ func setupLocale(r *http.Request) (*http.Request, error) {
 		return nil, err
 	}
 
-	ctx = context.WithValue(ctx, web.LocaleCtxKey, locale)
+	// The frontend only understands locale codes, not a whole Accept-Language header.
+	ctx = context.WithValue(ctx, web.LocaleCtxKey, ctxi18n.Locale(ctx).Code().String())
 
 	return r.WithContext(ctx), nil
 }
