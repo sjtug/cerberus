@@ -1,8 +1,12 @@
 package hashwx
 
 import (
+	"context"
+	"math/rand/v2"
 	"sync"
 	"testing"
+
+	"github.com/tetratelabs/wazero"
 )
 
 func testSeed() *[SeedSize]byte {
@@ -54,6 +58,43 @@ func TestHashConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// wazero's compiler has had miscompiles its interpreter does not share, e.g. wazero#2508 and wazero#2620.
+func TestCompilerMatchesInterpreter(t *testing.T) {
+	ctx := context.Background()
+	open := func(cfg wazero.RuntimeConfig) *instance {
+		m, err := newModule(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.rt.Close(ctx) })
+		inst, err := m.newInstance(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inst
+	}
+	compiled := open(wazero.NewRuntimeConfigCompiler())
+	interpreted := open(wazero.NewRuntimeConfigInterpreter())
+
+	rng := rand.NewChaCha8(*testSeed())
+	for range 2000 {
+		var seed [SeedSize]byte
+		_, _ = rng.Read(seed[:])
+		nonce := rng.Uint64()
+		want, err := interpreted.hash(ctx, &seed, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := compiled.hash(ctx, &seed, nonce)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("seed %x, nonce %d: compiler %016x, interpreter %016x", seed, nonce, got, want)
+		}
+	}
 }
 
 func BenchmarkHash(b *testing.B) {

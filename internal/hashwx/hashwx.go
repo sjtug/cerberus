@@ -34,14 +34,18 @@ type instance struct {
 }
 
 var compile = sync.OnceValues(func() (*module, error) {
+	return newModule(wazero.NewRuntimeConfig())
+})
+
+func newModule(cfg wazero.RuntimeConfig) (*module, error) {
 	ctx := context.Background()
-	rt := wazero.NewRuntime(ctx)
+	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
 	compiled, err := rt.CompileModule(ctx, wasmBinary)
 	if err != nil {
 		return nil, fmt.Errorf("compile hashwx.wasm: %w", err)
 	}
 	return &module{rt: rt, compiled: compiled, idle: make(chan *instance, runtime.GOMAXPROCS(0))}, nil
-})
+}
 
 type module struct {
 	rt       wazero.Runtime
