@@ -74,7 +74,7 @@ test.describe('webassembly disabled', () => {
     const fallbackRequests = trackFallbackWorker(page);
     const answerResponse = waitForAnswer(page, 303);
 
-    await page.goto('/foo.iso', { waitUntil: 'commit' });
+    await page.goto('/soft/foo.iso', { waitUntil: 'commit' });
 
     await expect(page.getByText('Your browser does not support WebAssembly. Computation may be slower.')).toBeVisible();
 
@@ -115,6 +115,21 @@ test.describe(() => {
     await expect(page.getByText('Hello, foo.iso!')).toBeVisible();
     expect(fallbackRequests).toHaveLength(0);
   });
+
+  for (const path of ['/foo.iso', '/nowasm/soft/foo.iso']) {
+    test(`must stop all workers without terminating them on ${path}`, async ({ page }) => {
+      await deferAnswer(page);
+      await page.addInitScript(() => {
+        Worker.prototype.terminate = () => { };
+      });
+
+      await page.goto(path, { waitUntil: 'commit' });
+
+      await expect(page.getByText('Verification Complete!')).toBeVisible({ timeout: 20000 });
+      await expect.poll(() => page.workers().length).toBe(0);
+      await expect(page.getByText(/^Took \d+ms, [1-9]\d* iterations$/)).toBeVisible();
+    });
+  }
 
   test('must fail when response is incorrect', async ({ page }) => {
     await page.route('**/.cerberus/answer', async (route, request) => {

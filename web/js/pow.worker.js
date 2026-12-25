@@ -1,18 +1,17 @@
-import { openContext, search } from './pow.search.js';
+import { openContext, search, serve } from './pow.search.js';
 
 const HASHWX_COMPILED = 1;
 
-addEventListener('message', (event) => {
-  // NOTE errors are not bubbled up if you change this to async
-  const hwx = new WebAssembly.Instance(event.data.wasmModule, {}).exports;
+serve(async (job) => {
+  const hwx = new WebAssembly.Instance(job.wasmModule, {}).exports;
   const { ctx, make: setSeed } = openContext(hwx, HASHWX_COMPILED);
   const reg = hwx.hashwx_registers(ctx);
   const mem = hwx.hashwx_memory(ctx);
   // The hash comes back as a signed i64; limit <= 2^63 since difficulty >= 1.
-  const limit = 1n << BigInt(64 - event.data.difficulty);
+  const limit = 1n << BigInt(64 - job.difficulty);
   let exec;
 
-  search({
+  await search({
     // Each seed yields a new WebAssembly module implementing that hash function.
     make(seed) {
       setSeed(seed);
@@ -25,5 +24,5 @@ addEventListener('message', (event) => {
       const hash = hwx.hashwx_exec_final(ctx);
       return hash >= 0n && hash < limit ? hash : null;
     },
-  }, event.data);
+  }, job);
 });
