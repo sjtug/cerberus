@@ -3,10 +3,13 @@ package directives
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/sjtug/cerberus/core"
+	"github.com/sjtug/cerberus/web"
 )
 
 func TestNormalizeRedirect(t *testing.T) {
@@ -183,5 +186,27 @@ func TestVerifyAnswer(t *testing.T) {
 				t.Fatalf("verifyAnswer() = %v, want %v", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestSetupLocaleResolvesHeader(t *testing.T) {
+	ensureTestI18n()
+	for header, want := range map[string]string{
+		"":                        "en",
+		"en,zh;q=0.8":             "en",
+		"zh-CN,zh;q=0.9":          "zh",
+		"ko,en;q=0.9":             "ko",
+		"fr-FR,fr;q=0.9,en;q=0.8": "en",
+		"de":                      "en",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Accept-Language", header)
+		r, err := setupLocale(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := web.GetLocale(r.Context()); got != want {
+			t.Errorf("Accept-Language %q resolved to %q, want %q", header, got, want)
+		}
 	}
 }
