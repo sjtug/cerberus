@@ -66,6 +66,11 @@ A challenge expires after 2 minutes, so keep `max_difficulty` low enough for slo
 - **Monotone cookies & step-up**: solved JWT cookies carry their verified `"difficulty"` claim (`token.difficulty >= required` passes automatically). Stepping up a valid lower-tier cookie preserves that browser cookie and avoids burning approvals until the stronger proof succeeds.
 - **Rolling upgrades**: HashWX challenges are not compatible with the BLAKE3 challenges of v0.6.0 and earlier. Upgrade all nodes sharing a signing key together; challenges in flight during the switch fail and have to be solved again.
 
+### Site requirements
+
+- **Serve over HTTPS.** Safari 27 disables JIT compilation on plain `http://` pages, which makes solving many times slower.
+- **Allow WebAssembly and blob workers.** If your site sends a Content Security Policy, the challenge page needs `script-src 'self' 'wasm-unsafe-eval'; worker-src blob:` (plus the `asset_url` origin, if set). Without `'wasm-unsafe-eval'`, browsers use the much slower JavaScript fallback.
+
 ## Roadmap
 
 - [x] More frequent challenges (each solution only grants a few accesses)
