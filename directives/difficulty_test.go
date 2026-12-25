@@ -418,7 +418,7 @@ func TestStepUpPendingDeduplicationAndFingerprintApprovalPreservation(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	approvalID := inst.IssueApproval(1)
+	approvalID := inst.IssueApproval()
 	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   chal,
 		"difficulty":  1,
@@ -605,7 +605,7 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 
 	// 4. Legacy v0.5.0 JWT cookie (missing "difficulty" claim) passes default route
 	// and steps up cleanly on escalated route without deleting the cookie or burning an approval.
-	approvalID := inst.IssueApproval(1)
+	approvalID := inst.IssueApproval()
 	legacyToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   chal,
 		"response":    resp,
@@ -654,5 +654,110 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 	}
 	if defRec.Code != http.StatusOK || defRec.Header().Get(inst.HeaderName) != "PASS" {
 		t.Fatalf("legacy cookie on default route status=%d hdr=%q want 200 PASS", defRec.Code, defRec.Header().Get(inst.HeaderName))
+	}
+}
+
+func TestEscalationAppliesOnlyToNewChallenges(t *testing.T) {
+	inst := newTestInstance(t, core.Config{Difficulty: 1, MaxDifficulty: 3, EscalateAfter: 1})
+	ep := &Endpoint{instance: inst, logger: zap.NewNop()}
+	mw := &Middleware{BaseURL: "/.cerberus", AccessPerApproval: 2, instance: inst, logger: zap.NewNop()}
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	const clientIP = "198.51.100.77"
+
+	visit := func(ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req, _ := newCaddyTestRequest(http.MethodGet, "https://mirror.test/a.iso", ip, nil)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		if err := mw.ServeHTTP(rec, req, next); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	challenged := func(rec *httptest.ResponseRecorder, difficulty int) {
+		t.Helper()
+		if body := html.UnescapeString(rec.Body.String()); !strings.Contains(body, fmt.Sprintf(`"difficulty":%d,`, difficulty)) {
+			t.Fatalf("expected a challenge of difficulty %d, got status %d", difficulty, rec.Code)
+		}
+	}
+	solve := func(difficulty int, nonce uint32) *http.Cookie {
+		t.Helper()
+		probe, _ := newCaddyTestRequest(http.MethodGet, "https://mirror.test/a.iso", clientIP, nil)
+		chal, err := challengeFor(probe, inst, difficulty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Unix()
+		sig := calcSignature(chal, difficulty, nonce, ts, inst)
+		solution, response := solvePoW(t, chal, difficulty, nonce, ts, sig)
+		form := url.Values{
+			"nonce":     {strconv.FormatUint(uint64(nonce), 10)},
+			"ts":        {strconv.FormatInt(ts, 10)},
+			"signature": {sig},
+			"solution":  {strconv.FormatUint(solution, 10)},
+			"response":  {response},
+			"redir":     {"/a.iso"},
+		}
+		req, _ := newCaddyTestRequest(http.MethodPost, "https://mirror.test/answer", clientIP, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		if err := ep.ServeHTTP(rec, req, nil); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("answer status = %d, want 303", rec.Code)
+		}
+		return rec.Result().Cookies()[0]
+	}
+
+	challenged(visit(clientIP, nil), 1)
+	cookie := solve(1, 1)
+	solve(1, 2) // counts decay at once, so a single solve stays below 1
+	challenged(visit(clientIP, nil), 2)
+
+	// The route allows two requests per approval, whatever the current escalation.
+	for i := range 2 {
+		if rec := visit(clientIP, cookie); rec.Code != http.StatusOK || rec.Header().Get(inst.HeaderName) != "PASS" {
+			t.Fatalf("request %d with an earned approval was not passed", i+1)
+		}
+	}
+	challenged(visit(clientIP, cookie), 2)
+
+	for nonce := range uint32(6) {
+		solve(2, nonce+3)
+	}
+	challenged(visit(clientIP, nil), 3) // clamped by MaxDifficulty
+	challenged(visit("203.0.113.9", nil), 1)
+}
+
+func TestUnmarshalCaddyfileEscalation(t *testing.T) {
+	for value, want := range map[string]int{"100": 100, "off": -1} {
+		var app App
+		if err := app.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n escalate_after " + value + "\n}")); err != nil {
+			t.Fatal(err)
+		}
+		if app.EscalateAfter != want {
+			t.Errorf("escalate_after %s = %d, want %d", value, app.EscalateAfter, want)
+		}
+	}
+	var mw Middleware
+	if err := mw.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n access_per_approval 2\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if mw.AccessPerApproval != 2 {
+		t.Errorf("access_per_approval = %d, want 2", mw.AccessPerApproval)
+	}
+	for _, bad := range []string{"escalate_after 0", "escalate_after -5", "escalate_after soon"} {
+		if err := new(App).UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n " + bad + "\n}")); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+	if err := new(Middleware).UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n access_per_approval 0\n}")); err == nil {
+		t.Error("access_per_approval 0 should be rejected")
 	}
 }

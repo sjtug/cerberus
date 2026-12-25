@@ -3,9 +3,12 @@ package core
 import (
 	"crypto/ed25519"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/sjtug/cerberus/internal/ipblock"
 )
 
@@ -198,5 +201,71 @@ func TestBlocklist(t *testing.T) {
 				t.Errorf("expected blocklist status to be %v, got %v", tt.expected, got)
 			}
 		})
+	}
+}
+
+func TestUseApproval(t *testing.T) {
+	state := newTestState(t)
+	defer state.Close()
+
+	spend := func(id uuid.UUID, accesses int32) (allowed int32) {
+		for state.UseApproval(id, accesses) {
+			allowed++
+		}
+		return allowed
+	}
+
+	for _, n := range []int32{1, 2, 3, 7, 8, 100, 1000} {
+		if got := spend(state.IssueApproval(), n); got != n {
+			t.Errorf("approval allowed %d requests, want %d", got, n)
+		}
+	}
+
+	id := state.IssueApproval()
+	if !state.UseApproval(id, 8) {
+		t.Fatal("fresh approval rejected")
+	}
+	if got := spend(id, 1); got != 1 {
+		t.Errorf("partly spent approval allowed %d requests on a costlier route, want 1", got)
+	}
+
+	if state.UseApproval(uuid.New(), 8) {
+		t.Error("unknown approval accepted")
+	}
+}
+
+func TestUseApprovalConcurrent(t *testing.T) {
+	state := newTestState(t)
+	defer state.Close()
+
+	id := state.IssueApproval()
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Go(func() {
+			if state.UseApproval(id, 8) {
+				allowed.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if got := allowed.Load(); got != 8 {
+		t.Errorf("approval allowed %d parallel requests, want 8", got)
+	}
+}
+
+func TestEscalationPerIPBlock(t *testing.T) {
+	state := newTestState(t)
+	defer state.Close()
+
+	busy, idle := newTestIPBlock(t, "192.0.2.1"), newTestIPBlock(t, "198.51.100.1")
+	for range 5 {
+		state.AddSolve(busy)
+	}
+	if got := state.Escalation(busy, 2); got != 2 {
+		t.Errorf("busy block escalation = %d, want 2", got)
+	}
+	if got := state.Escalation(idle, 2); got != 0 {
+		t.Errorf("idle block escalation = %d, want 0", got)
 	}
 }

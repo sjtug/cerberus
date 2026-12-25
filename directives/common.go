@@ -286,11 +286,25 @@ func parseDifficultyVar(r *http.Request, varName string) (int, bool) {
 	return int(n), true
 }
 
-func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
-	maxAllowed := core.MaxSupportedDifficulty
-	if c.MaxDifficulty > 0 && c.MaxDifficulty < maxAllowed {
-		maxAllowed = c.MaxDifficulty
+func maxAllowedDifficulty(c *core.Instance) int {
+	if c.MaxDifficulty > 0 && c.MaxDifficulty < core.MaxSupportedDifficulty {
+		return c.MaxDifficulty
 	}
+	return core.MaxSupportedDifficulty
+}
+
+// escalateDifficulty raises the difficulty of a new challenge for IP blocks that solve many.
+// Existing approvals are unaffected: their difficulty is only checked against resolveDifficulty.
+func escalateDifficulty(r *http.Request, c *core.Instance, difficulty int) int {
+	ipBlock, ok := caddyhttp.GetVar(r.Context(), core.VarIPBlock).(ipblock.IPBlock)
+	if !ok {
+		return difficulty
+	}
+	return max(difficulty, min(difficulty+c.Escalation(ipBlock, c.EscalateAfter), maxAllowedDifficulty(c)))
+}
+
+func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
+	maxAllowed := maxAllowedDifficulty(c)
 
 	d := c.Difficulty
 	if m != nil {
