@@ -199,7 +199,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// Now we know the user passed the challenge, we issue an approval and sign the result.
-	approvalID := c.IssueApproval(c.AccessPerApproval)
+	approvalID := c.IssueApproval()
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   challenge,
 		"difficulty":  difficulty,
@@ -230,6 +230,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	if ipBlockRaw != nil {
 		ipBlock := ipBlockRaw.(ipblock.IPBlock)
 		c.DecPending(ipBlock)
+		c.AddSolve(ipBlock)
 	}
 
 	normalizedRedir, err := normalizeRedirect(redir)
