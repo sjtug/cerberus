@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import tailwindcss from '@tailwindcss/vite'
-import { ViteImageOptimizer } from 'vite-plugin-image-optimizer'
+import { imagetools } from 'vite-imagetools'
 
 const hashwxDist = fileURLToPath(new URL('../internal/hashwx/dist', import.meta.url))
 
@@ -57,15 +57,17 @@ const licenseOutput = {
     postFooter: (chunk) => (usesHashwx(chunk) ? '' : '// @license-end'),
 }
 
+// Lossless alpha, the default, would more than double the size of the mascots.
+const alphaQuality = (config) =>
+    config.alphaQuality && ((_state, image) => image.webp({ alphaQuality: Number(config.alphaQuality) }))
+
 export default defineConfig({
     plugins: [
         tailwindcss(),
-        ViteImageOptimizer({
-            test: /\.png$/i,
-            png: {
-                quality: 20,
-                palette: true,
-            },
+        imagetools({
+            // Mascots are shown at up to 256 CSS pixels.
+            defaultDirectives: new URLSearchParams({ w: '512', format: 'webp', quality: '65', effort: 'max', alphaQuality: '60' }),
+            extendTransforms: (builtins) => [...builtins, alphaQuality],
         }),
     ],
     resolve: {

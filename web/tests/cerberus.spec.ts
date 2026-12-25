@@ -35,6 +35,13 @@ const submitAnswer = async (page: Page) => {
 const challengeDifficulty = async (page: Page) =>
   JSON.parse((await page.locator('#challenge-script').getAttribute('x-challenge'))!).difficulty;
 
+// Fails if the image is missing or cannot be decoded.
+const expectMascot = async (page: Page, name: string) => {
+  const mascot = page.locator('#mascot').first(); // the hidden no-JavaScript message has one too
+  await expect(mascot).toHaveAttribute('src', new RegExp(`${name}-[^/]+\\.webp$`));
+  await expect.poll(() => mascot.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+};
+
 test.beforeEach(async ({ page }) => {
   page.on('pageerror', (error) => {
     console.error(error);
@@ -110,6 +117,7 @@ test.describe(() => {
     await expect(page.getByText('Verification Complete!')).toBeVisible();
     await expect(page.getByText(/^Took \d+ms, [1-9]\d* iterations$/)).toBeVisible();
 
+    await expectMascot(page, 'mascot-pass');
     await submitAnswer(page);
     await answerResponse;
     await expect(page.getByText('Hello, foo.iso!')).toBeVisible();
@@ -147,6 +155,7 @@ test.describe(() => {
 
     await answerResponse;
     await expect(page.getByText('Server returned an error that we cannot handle.')).toBeVisible();
+    await expectMascot(page, 'mascot-fail');
   });
 
   test('must support stepped difficulty, monotone pass-through, and step-up cookie retention', async ({ page }) => {

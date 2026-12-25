@@ -20,8 +20,7 @@
     "@playwright/test": "~1.61.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^24.19.5",
-    "sharp": "^0.35.6",
     "vite": "^8.4.5",
-    "vite-plugin-image-optimizer": "^2.0.3"
+    "vite-imagetools": "^12.0.2"
   }
 }
