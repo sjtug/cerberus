@@ -75,7 +75,7 @@ devenv tasks run go:lint
   - `js/pow.js.worker.js`: Fallback Web Worker running the wasm2js build of HashWX
   - `js/assets.mjs`: Ensures all images are included in Vite manifest
   - `tests/`: Playwright e2e tests for UI and auth flow
-  - `vite.config.mjs`: Builds and bundles frontend assets with manifest
+  - `vite.config.mjs`: Builds and bundles frontend assets with manifest, converting the PNGs in `img/` to resized WebP
 - **nix/hashwx.nix**: Builds `hashwx.wasm` with Emscripten and its wasm2js fallback, installed into `internal/hashwx/dist` by the `wasm:build` task
 
 ### Key Design Patterns
