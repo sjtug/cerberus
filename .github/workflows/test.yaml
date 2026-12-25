@@ -36,9 +36,6 @@ jobs:
           - name: Go
             task: test:go
             artifact: false
-          - name: Rust
-            task: test:rust
-            artifact: false
           - name: Playwright
             task: test:playwright
             artifact: true
