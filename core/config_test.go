@@ -2,6 +2,8 @@ package core
 
 import (
 	"testing"
+
+	"go.uber.org/zap"
 )
 
 func TestLoadEd25519Key(t *testing.T) {
@@ -38,4 +40,24 @@ cxmAhDCdkx6OZkjWVeVANO29PgdeUDmTSeyKB817nYHyAAAAAAECAwQF
 			t.Fatalf("parsed keys are not equal (pkcs8 != hex)")
 		}
 	})
+}
+
+func TestValidateDifficulty(t *testing.T) {
+	for _, tt := range []struct {
+		difficulty int
+		wantErr    bool
+	}{
+		{difficulty: -1, wantErr: true},
+		{difficulty: 1},
+		{difficulty: MaxSupportedDifficulty},
+		{difficulty: MaxSupportedDifficulty + 1, wantErr: true},
+	} {
+		c := Config{Difficulty: tt.difficulty}
+		if err := c.Provision(zap.NewNop()); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Validate(); (err != nil) != tt.wantErr {
+			t.Errorf("Validate() with difficulty %d = %v, wantErr %v", tt.difficulty, err, tt.wantErr)
+		}
+	}
 }

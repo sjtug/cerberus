@@ -3,6 +3,7 @@ package directives
 import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/sjtug/cerberus/core"
+	"github.com/sjtug/cerberus/internal/hashwx"
 )
 
 // App is the global configuration for cerberus.
@@ -35,7 +36,7 @@ func (c *App) Provision(context caddy.Context) error {
 
 	c.instance = instance
 
-	return nil
+	return hashwx.Init()
 }
 
 func (c *App) Validate() error {

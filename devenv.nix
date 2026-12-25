@@ -1,18 +1,11 @@
-{ config, inputs, pkgs, ... }:
+{ config, pkgs, ... }:
 
 {
-  overlays = [
-    (import inputs.rust-overlay)
-  ];
-
   # https://devenv.sh/packages/
   packages = with pkgs; [
     git
     xcaddy
     golangci-lint
-    wasm-pack
-    wabt
-    moreutils
     jq
     playwright-test
   ];
@@ -37,53 +30,17 @@
     let
       # NOTE we temporarily use `go tool templ` before nixpkgs updates go-templ to v0.3.1020
       templ = "go tool templ";
-      wasm-pack = "${pkgs.wasm-pack}/bin/wasm-pack";
       pnpm = "${config.languages.javascript.pnpm.package}/bin/pnpm";
       golangci-lint = "${pkgs.golangci-lint}/bin/golangci-lint";
-      wasm-validate = "${pkgs.wabt}/bin/wasm-validate";
       node = "${pkgs.nodejs}/bin/node";
-      jq = "${pkgs.jq}/bin/jq";
-      sponge = "${pkgs.moreutils}/bin/sponge";
-      rust-toolchain = pkgs.rust-bin.selectLatestNightlyWith (
-        toolchain:
-        toolchain.minimal.override {
-          extensions = [ "rust-src" ];
-          targets = [ "wasm32-unknown-unknown" ];
-        }
-      );
+      hashwx = pkgs.callPackage ./nix/hashwx.nix { };
     in
     {
-      "wasm:build-mvp".exec = ''
-        PATH="${rust-toolchain}/bin:$PATH" \
-        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Ctarget-cpu=mvp" \
-        ${wasm-pack} build --target web -d pkg-mvp --out-name pow_mvp ./pow --no-default-features -Z build-std=panic_abort,std
-
-        ${wasm-validate} ./pow/pkg-mvp/pow_mvp_bg.wasm \
-          --disable-mutable-globals \
-          --disable-saturating-float-to-int \
-          --disable-sign-extension \
-          --disable-multi-value \
-          --disable-bulk-memory \
-          --disable-reference-types \
-          --disable-simd
-
-        ${jq} '.name = "pow-wasm-mvp"' pow/pkg-mvp/package.json | ${sponge} pow/pkg-mvp/package.json
-      '';
-
-      "wasm:build-simd".exec = ''
-        PATH="${rust-toolchain}/bin:$PATH" \
-        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Ctarget-cpu=mvp -Ctarget-feature=+simd128" \
-        ${wasm-pack} build --target web -d pkg-simd --out-name pow_simd ./pow --no-default-features -Z build-std=panic_abort,std
-
-        ${wasm-validate} ./pow/pkg-simd/pow_simd_bg.wasm \
-          --disable-mutable-globals \
-          --disable-saturating-float-to-int \
-          --disable-sign-extension \
-          --disable-multi-value \
-          --disable-bulk-memory \
-          --disable-reference-types
-
-        ${jq} '.name = "pow-wasm-simd"' pow/pkg-simd/package.json | ${sponge} pow/pkg-simd/package.json
+      # hashwx.wasm is embedded by the Go verifier and bundled by Vite together with its wasm2js fallback.
+      "wasm:build".exec = ''
+        mkdir -p internal/hashwx/dist
+        install -m 644 ${hashwx}/hashwx.wasm ${hashwx}/hashwx.mjs \
+          ${hashwx}/LICENSE ${hashwx}/COPYING ${hashwx}/NOTICE internal/hashwx/dist/
       '';
 
       "js:install" = {
@@ -91,10 +48,6 @@
           cd web
           ${pnpm} install
         '';
-        after = [
-          "wasm:build-mvp"
-          "wasm:build-simd"
-        ];
       };
       "js:bundle" = {
         exec = ''
@@ -104,6 +57,7 @@
         after = [
           "js:install"
           "js:icu"
+          "wasm:build"
         ];
       };
       "go:codegen".exec = "${templ} generate";
@@ -115,7 +69,7 @@
         '';
         after = [ "js:install" ];
       };
-      "dist:clean".exec = "rm -rf ./web/dist";
+      "dist:clean".exec = "rm -rf ./web/dist ./internal/hashwx/dist";
       "dist:build".after = [
         "js:bundle"
         "go:codegen"
@@ -124,22 +78,13 @@
         exec = "${golangci-lint} run";
         after = [
           "go:codegen"
+          "wasm:build"
         ];
       };
       "test:go" = {
         exec = "go test ./...";
         after = [
           "dist:build"
-        ];
-      };
-      "test:rust" = {
-        exec = ''
-          cd pow
-          PATH="${rust-toolchain}/bin:${pkgs.nodejs}/bin:$PATH" \
-            ${wasm-pack} test --node
-        '';
-        after = [
-          "js:install"
         ];
       };
       "test:playwright" = {

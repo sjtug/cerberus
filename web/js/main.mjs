@@ -114,7 +114,7 @@ const main = async () => {
   const t0 = Date.now();
   let lastUpdate = 0;
 
-  const likelihood = Math.pow(16, -difficulty / 2);
+  const likelihood = Math.pow(2, -difficulty);
 
   let totalIters = 0;
 
@@ -151,7 +151,7 @@ const main = async () => {
   ui.title(t('success.title'));
   ui.mascotState('pass');
   ui.status(t('success.verification_complete'));
-  ui.metrics(t('success.took_time_iterations', { time: t1 - t0, iterations: solution }));
+  ui.metrics(t('success.took_time_iterations', { time: t1 - t0, iterations: totalIters }));
   ui.progressMessage('');
   ui.progress(0);
 

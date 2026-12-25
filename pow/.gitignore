@@ -1,7 +1,0 @@
-/target
-**/*.rs.bk
-bin/
-pkg/
-pkg-mvp/
-pkg-simd/
-wasm-pack.log
