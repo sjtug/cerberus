@@ -50,7 +50,7 @@ Check [Caddyfile](Caddyfile) for an example configuration.
 
 `difficulty` is the number of leading zero bits required in the 64-bit HashWX output, so a challenge takes 2^`difficulty` hashes on average. It defaults to 16 and must be between 1 and 40. With WebAssembly, a modern phone computes roughly 0.8M hashes per second, so `difficulty 18` takes about a third of a second and each extra bit doubles that. Browsers without WebAssembly fall back to a JavaScript implementation that is 15 (Safari) to 55 (Chrome) times slower.
 
-A challenge expires after 2 minutes, so keep `max_difficulty` low enough for slow devices to finish in time. At 20 bits, a phone needs about 1 second on average with WebAssembly, but 20 to 75 seconds without it.
+A challenge expires after 5 minutes, so keep `max_difficulty` low enough for slow devices to finish in time. At 20 bits, a phone needs about 1 second on average with WebAssembly, but 20 to 75 seconds without it.
 
 > [!WARNING]
 > Versions before the switch to HashWX counted `difficulty` in 2-bit steps of a BLAKE3 hash. Old values mean something entirely different now: `difficulty 14` used to require about 2^28 hashes and now requires 2^14. Pick new values for `difficulty`, `max_difficulty` and anything feeding `difficulty_var` when upgrading.
