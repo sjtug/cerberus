@@ -25,7 +25,7 @@ https://localhost:9693 {
 	}
 
 	@cerberus_soft {
-		path /soft/*.iso
+		path /soft/*.iso /nowasm/soft/*.iso
 		header User-Agent *Mozilla*
 	}
 
@@ -49,7 +49,7 @@ https://localhost:9693 {
 
 	@cerberus {
 		path *.iso
-		not path /soft/* /var-stepped/*
+		not path /soft/* /nowasm/soft/* /var-stepped/*
 		header User-Agent *Mozilla*
 	}
 
