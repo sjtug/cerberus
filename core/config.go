@@ -17,9 +17,9 @@ import (
 const (
 	DefaultCookieName        = "cerberus-auth"
 	DefaultHeaderName        = "X-Cerberus-Status"
-	DefaultDifficulty        = 4
-	DefaultMaxDifficulty     = 12
-	MaxSupportedDifficulty   = 16
+	DefaultDifficulty        = 16
+	DefaultMaxDifficulty     = 20
+	DefaultEscalateAfter     = 2048
 	DefaultMaxPending        = 128
 	DefaultAccessPerApproval = 8
 	DefaultBlockTTL          = time.Hour * 24 // 1 day
@@ -32,12 +32,22 @@ const (
 	DefaultIPV6Prefix        = 64
 )
 
+// Solutions stay below 1<<SolutionBits, within the 53-bit integer range of JS numbers.
+const SolutionBits = 48
+
+// MaxSupportedDifficulty leaves about 2^8 expected solutions in the solution space.
+const MaxSupportedDifficulty = SolutionBits - 8
+
 type Config struct {
-	// Challenge difficulty (number of 2-bit leading-zero steps required in the hash,
-	// i.e. 2*Difficulty leading zero bits; supported range 1..16).
+	// Challenge difficulty: required leading zero bits of the 64-bit HashWX output.
+	// The expected work is 2^difficulty hashes (1..MaxSupportedDifficulty).
 	Difficulty int `json:"difficulty,omitempty"`
-	// Upper bound on per-route or request-variable escalated challenge difficulty (1..16).
+	// Upper bound on per-route or request-variable escalated challenge difficulty (1..MaxSupportedDifficulty).
 	MaxDifficulty int `json:"max_difficulty,omitempty"`
+	// EscalateAfter is the number of recently solved challenges from an IP block at which its new
+	// challenges become one bit harder, and again for each doubling, up to MaxDifficulty.
+	// Negative disables escalation.
+	EscalateAfter int `json:"escalate_after,omitempty"`
 	// When set to true, the handler will drop the connection instead of returning a 403 if the IP is blocked.
 	Drop bool `json:"drop,omitempty"`
 	// Ed25519 signing key file path. If not provided, a new key will be generated.
@@ -84,6 +94,9 @@ func (c *Config) Provision(logger *zap.Logger) error {
 		if c.Difficulty > c.MaxDifficulty && c.Difficulty <= MaxSupportedDifficulty {
 			c.MaxDifficulty = c.Difficulty
 		}
+	}
+	if c.EscalateAfter == 0 {
+		c.EscalateAfter = DefaultEscalateAfter
 	}
 	if c.MaxPending == 0 {
 		c.MaxPending = DefaultMaxPending

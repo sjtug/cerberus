@@ -23,6 +23,7 @@ import (
 	"github.com/invopop/ctxi18n"
 	"github.com/invopop/ctxi18n/i18n"
 	"github.com/sjtug/cerberus/core"
+	"github.com/sjtug/cerberus/internal/hashwx"
 	"github.com/sjtug/cerberus/internal/ipblock"
 	"github.com/sjtug/cerberus/web"
 	"github.com/zeebo/blake3"
@@ -91,24 +92,19 @@ func blake3sum(text string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// blake3Prf calculates the PRF output for a given challenge prefix and nonce.
-//
-// The expected prefix is 64 bytes of hex-encoded blake3 hash.
-// The nonce is a 64-bit integer (word ordering is swapped to accomodate JS number mantissa limits).
-func blake3Prf(prefix string, nonce uint64) (string, error) {
-	hash := blake3.New()
-	_, err := hash.WriteString(prefix)
-	if err != nil {
-		return "", err
-	}
-	var nonceBytes [8]byte
-	swappedNonce := (nonce << 32) | (nonce >> 32)
-	binary.LittleEndian.PutUint64(nonceBytes[:], swappedNonce)
-	_, err = hash.Write(nonceBytes[:])
-	if err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+// 1<<noncesPerSeedLog2 nonces share one HashWX function; each seed
+// costs the browser a WebAssembly compilation.
+const noncesPerSeedLog2 = 16
+
+// powHash evaluates the proof of work for a solution to the challenge data:
+// HashWX seeded with blake3(blake3(data) || u64le(solution >> 16)), applied to solution.
+func powHash(data string, solution uint64) (uint64, error) {
+	salt := blake3.Sum256([]byte(data))
+	var input [len(salt) + 8]byte
+	copy(input[:], salt[:])
+	binary.LittleEndian.PutUint64(input[len(salt):], solution>>noncesPerSeedLog2)
+	seed := blake3.Sum256(input[:])
+	return hashwx.Hash(&seed, solution)
 }
 
 func challengeFor(r *http.Request, c *core.Instance, difficulty int) (string, error) {
@@ -290,11 +286,25 @@ func parseDifficultyVar(r *http.Request, varName string) (int, bool) {
 	return int(n), true
 }
 
-func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
-	maxAllowed := core.MaxSupportedDifficulty
-	if c.MaxDifficulty > 0 && c.MaxDifficulty < maxAllowed {
-		maxAllowed = c.MaxDifficulty
+func maxAllowedDifficulty(c *core.Instance) int {
+	if c.MaxDifficulty > 0 && c.MaxDifficulty < core.MaxSupportedDifficulty {
+		return c.MaxDifficulty
 	}
+	return core.MaxSupportedDifficulty
+}
+
+// escalateDifficulty raises the difficulty of a new challenge for IP blocks that solve many.
+// Existing approvals are unaffected: their difficulty is only checked against resolveDifficulty.
+func escalateDifficulty(r *http.Request, c *core.Instance, difficulty int) int {
+	ipBlock, ok := caddyhttp.GetVar(r.Context(), core.VarIPBlock).(ipblock.IPBlock)
+	if !ok {
+		return difficulty
+	}
+	return max(difficulty, min(difficulty+c.Escalation(ipBlock, c.EscalateAfter), maxAllowedDifficulty(c)))
+}
+
+func resolveDifficulty(r *http.Request, m *Middleware, c *core.Instance) int {
+	maxAllowed := maxAllowedDifficulty(c)
 
 	d := c.Difficulty
 	if m != nil {
@@ -461,7 +471,8 @@ func setupLocale(r *http.Request) (*http.Request, error) {
 		return nil, err
 	}
 
-	ctx = context.WithValue(ctx, web.LocaleCtxKey, locale)
+	// The frontend only understands locale codes, not a whole Accept-Language header.
+	ctx = context.WithValue(ctx, web.LocaleCtxKey, ctxi18n.Locale(ctx).Code().String())
 
 	return r.WithContext(ctx), nil
 }

@@ -1,36 +1,24 @@
 import PowWorker from './pow.worker.js?worker&inline';
-import PowJsWorker from './pow.js.worker.js?worker&inline';
-import wasmUrlMvp from "pow-wasm-mvp/pow_mvp_bg.wasm?url";
-import wasmUrlSimd from "pow-wasm-simd/pow_simd_bg.wasm?url";
+import wasmUrl from "hashwx-dist/hashwx.wasm?url";
 
-const simdProbeModule = new Uint8Array([
-  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 7,
-  5, 1, 1, 102, 0, 0, 10, 22, 1, 20, 0, 253, 12, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 11,
-]);
-
-const supportsWasm = () => {
-  return typeof WebAssembly !== "undefined" &&
-    [WebAssembly.validate, WebAssembly.instantiate].every(i => typeof i == "function");
-};
-
-const supportsSimd = () => {
-  try {
-    return WebAssembly.validate(simdProbeModule);
-  } catch {
-    return false;
-  }
-};
+const STOP_TIMEOUT_MS = 1000;
 
 export default async function process(
   data,
-  difficulty = 5,
+  difficulty,
   signal = null,
   progressCallback = null,
   fallbackCallback = null,
   threads = (navigator.hardwareConcurrency || 1),
 ) {
   const workers = [];
+  // Workers close themselves: Safari's terminate() does not interrupt a running WebAssembly loop.
+  const stopWorkers = () => workers.splice(0).forEach((worker) => {
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.postMessage('stop');
+    setTimeout(() => worker.terminate(), STOP_TIMEOUT_MS);
+  });
   const runWorkers = (WorkerClass, message) => Promise.race(
     Array(threads).fill(0).map((i, idx) => new Promise((resolve, reject) => {
       const worker = new WorkerClass();
@@ -48,26 +36,31 @@ export default async function process(
     }))
   );
 
-  try {
-    const useWasm = supportsWasm();
+  if (typeof BigInt === "undefined") {
+    throw new Error("BigInt is unavailable; please update your browser");
+  }
 
-    if (useWasm) {
+  try {
+    if (typeof WebAssembly !== "undefined") {
       try {
-        const hasSimd = supportsSimd();
-        const wasmUrl = hasSimd ? wasmUrlSimd : wasmUrlMvp;
-        const wasmModule = await (await fetch(wasmUrl)).arrayBuffer();
-        return await runWorkers(PowWorker, { wasmModule, hasSimd });
+        // Compiled once here and shared; workers only instantiate it.
+        const wasmModule = await WebAssembly.compile(await (await fetch(wasmUrl)).arrayBuffer());
+        return await runWorkers(PowWorker, { wasmModule });
       } catch (error) {
-        workers.forEach((w) => w.terminate());
-        workers.length = 0;
+        stopWorkers();
+        if (signal?.aborted) {
+          throw error;
+        }
         fallbackCallback?.(error);
       }
     } else {
       fallbackCallback?.(new Error("WebAssembly is unavailable"));
     }
 
+    // Loaded on demand: the wasm2js build is several times larger than hashwx.wasm.
+    const { default: PowJsWorker } = await import('./pow.js.worker.js?worker&inline');
     return await runWorkers(PowJsWorker, {});
   } finally {
-    workers.forEach((w) => w.terminate());
+    stopWorkers();
   }
 }

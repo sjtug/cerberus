@@ -1,6 +1,7 @@
 package directives
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -30,6 +31,8 @@ type Middleware struct {
 	// Optional Caddy request variable name (e.g. "challenge_difficulty") supplying an
 	// escalated challenge difficulty for this request (cannot downgrade below route/global difficulty).
 	DifficultyVar string `json:"difficulty_var,omitempty"`
+	// Optional number of requests one approval allows on this route (uses the global value when 0).
+	AccessPerApproval int32 `json:"access_per_approval,omitempty"`
 
 	instance *core.Instance
 	logger   *zap.Logger
@@ -72,6 +75,7 @@ func (m *Middleware) invokeAuth(w http.ResponseWriter, r *http.Request, difficul
 		clearCookie(w, c.CookieName)
 	}
 
+	difficulty = escalateDifficulty(r, c, difficulty)
 	challenge, err := challengeFor(r, c, difficulty)
 	if err != nil {
 		m.logger.Error("failed to calculate challenge", requestLogFields(r, &c.Config, zap.Error(err))...)
@@ -199,7 +203,7 @@ func (m *Middleware) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 		return m.invokeAuth(w, r, requiredDifficulty, !stillValid, countPending)
 	}
 
-	approved := c.DecApproval(approvalID)
+	approved := c.UseApproval(approvalID, cmp.Or(m.AccessPerApproval, c.AccessPerApproval))
 	if !approved {
 		logDebug(m.logger, r, &c.Config, "approval not found", zap.String("approval_id", approvalIDRaw))
 		return m.invokeAuth(w, r, requiredDifficulty, true, true)
@@ -234,6 +238,9 @@ func (m *Middleware) Validate() error {
 	}
 	if m.Difficulty < 0 || m.Difficulty > core.MaxSupportedDifficulty {
 		return fmt.Errorf("difficulty must be between 0 and %d", core.MaxSupportedDifficulty)
+	}
+	if m.AccessPerApproval < 0 {
+		return errors.New("access_per_approval must not be negative")
 	}
 	return nil
 }

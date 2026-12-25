@@ -2,8 +2,6 @@ package directives
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -34,116 +32,30 @@ func newSteppedTestInstance(t *testing.T, difficulty, maxDifficulty int) *core.I
 	})
 }
 
-// independentMaskOracle mirrors pow/src/lib.rs compute_mask_cerberus and
-// web/js/blake3.js computeMask without calling production checkAnswer.
-func independentMaskOracle(hexHash string, difficulty int) bool {
-	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty || len(hexHash) < 8 {
-		return false
-	}
-	raw, err := hex.DecodeString(hexHash[:8])
-	if err != nil || len(raw) != 4 {
-		return false
-	}
-	leWord := binary.LittleEndian.Uint32(raw)
-	var mask uint32
-	if difficulty == 16 {
-		mask = ^uint32(0)
-	} else {
-		// !(!0u32 >> (difficulty * 2)).swap_bytes()
-		shifted := ^uint32(0) >> uint(difficulty*2)
-		mask = ^bits.ReverseBytes32(shifted)
-	}
-	return (leWord & mask) == 0
-}
-
-// independentBitCountOracle counts big-endian leading zero bits directly.
-func independentBitCountOracle(hexHash string, difficulty int) bool {
-	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty || len(hexHash) < 8 {
-		return false
-	}
-	raw, err := hex.DecodeString(hexHash[:8])
-	if err != nil || len(raw) != 4 {
-		return false
-	}
-	beWord := binary.BigEndian.Uint32(raw)
-	return bits.LeadingZeros32(beWord) >= difficulty*2
-}
-
-// solvePoW uses the independent bit-counting oracle (never production checkAnswer).
+// solvePoW counts bits itself rather than relying on production checkAnswer.
 func solvePoW(t *testing.T, challenge string, difficulty int, nonce uint32, ts int64, signature string) (uint64, string) {
 	t.Helper()
-	saltStr, err := blake3sum(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature))
-	if err != nil {
-		t.Fatalf("blake3sum: %v", err)
-	}
-	for sol := uint64(0); sol < 200000; sol++ {
-		ans, err := blake3Prf(saltStr, sol)
+	data := fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature)
+	for sol := uint64(0); sol < 1<<(difficulty+8); sol++ {
+		hash, err := powHash(data, sol)
 		if err != nil {
-			t.Fatalf("blake3Prf: %v", err)
+			t.Fatalf("powHash: %v", err)
 		}
-		if independentBitCountOracle(ans, difficulty) {
-			return sol, ans
+		if bits.LeadingZeros64(hash) >= difficulty {
+			return sol, fmt.Sprintf("%016x", hash)
 		}
 	}
 	t.Fatalf("failed to solve PoW at difficulty %d", difficulty)
 	return 0, ""
 }
 
-func TestCheckAnswerMatchesSolverMaskForAllDifficulties(t *testing.T) {
+func TestCheckAnswerBoundariesForAllDifficulties(t *testing.T) {
 	for d := 1; d <= core.MaxSupportedDifficulty; d++ {
-		// Boundary 32-bit BE words: exact 2*d leading zeros (pass), 2*d-1 leading zeros (fail),
-		// all zeros (pass), and one-bit-too-high values across every nibble.
-		zeroBits := d * 2
-		var boundaryWords []uint32
-		boundaryWords = append(boundaryWords, 0, ^uint32(0))
-		if zeroBits < 32 {
-			// Highest passing BE value: (1 << (32 - zeroBits)) - 1
-			maxPass := (uint32(1) << uint(32-zeroBits)) - 1
-			minFail := uint32(1) << uint(32-zeroBits)
-			boundaryWords = append(boundaryWords, maxPass, minFail, minFail|1)
-			// Also specifically test the old bug boundary (2*d - 1 leading zero bits).
-			if zeroBits >= 2 {
-				oldBugWord := uint32(1) << uint(32-zeroBits)
-				boundaryWords = append(boundaryWords, oldBugWord)
+		minFail := uint64(1) << (64 - d)
+		for hash, want := range map[uint64]bool{0: true, minFail - 1: true, minFail: false, math.MaxUint64: false} {
+			if got := checkAnswer(fmt.Sprintf("%016x", hash), d); got != want {
+				t.Errorf("checkAnswer(%016x, %d) = %v, want %v", hash, d, got, want)
 			}
-		} else {
-			boundaryWords = append(boundaryWords, 1, 0x80000000)
-		}
-
-		for _, beWord := range boundaryWords {
-			var b [32]byte
-			binary.BigEndian.PutUint32(b[:4], beWord)
-			hexHash := hex.EncodeToString(b[:])
-			got := checkAnswer(hexHash, d)
-			wantMask := independentMaskOracle(hexHash, d)
-			wantBits := independentBitCountOracle(hexHash, d)
-			if wantMask != wantBits {
-				t.Fatalf("oracle mismatch d=%d word=%08x: mask=%v bits=%v", d, beWord, wantMask, wantBits)
-			}
-			if got != wantMask {
-				t.Fatalf("checkAnswer(%q, d=%d) = %v, want %v (beWord=%08x)", hexHash[:8], d, got, wantMask, beWord)
-			}
-		}
-	}
-
-	// Specifically verify odd difficulty=1 rejects '4'..'7' (only 1 leading zero bit) and accepts '0'..'3' (2 leading zero bits).
-	for _, ch := range []byte{'0', '1', '2', '3'} {
-		h := string(ch) + strings.Repeat("f", 63)
-		if !checkAnswer(h, 1) {
-			t.Fatalf("d=1 should accept leading nibble %q", ch)
-		}
-	}
-	for _, ch := range []byte{'4', '5', '6', '7', '8', '9', 'a', 'f'} {
-		h := string(ch) + strings.Repeat("0", 63)
-		if checkAnswer(h, 1) {
-			t.Fatalf("d=1 must reject leading nibble %q (< 2 leading zero bits)", ch)
-		}
-	}
-	// Out-of-range difficulties must always fail cleanly.
-	allZero := strings.Repeat("0", 64)
-	for _, bad := range []int{-1, 0, 17, 32, 100} {
-		if checkAnswer(allZero, bad) {
-			t.Fatalf("checkAnswer should reject unsupported difficulty %d", bad)
 		}
 	}
 }
@@ -184,18 +96,19 @@ func TestConfigAndMiddlewareValidationBounds(t *testing.T) {
 		return cfg
 	}
 
-	// Exceeding solver max (16) must fail validation.
+	const tooHigh = core.MaxSupportedDifficulty + 1
+
 	c1 := validBase()
-	c1.Difficulty = 17
-	c1.MaxDifficulty = 17
+	c1.Difficulty = tooHigh
+	c1.MaxDifficulty = tooHigh
 	if err := c1.Validate(); err == nil {
-		t.Fatal("expected error for difficulty > 16")
+		t.Fatal("expected error for unsupported difficulty")
 	}
 
 	c2 := validBase()
-	c2.MaxDifficulty = 17
+	c2.MaxDifficulty = tooHigh
 	if err := c2.Validate(); err == nil {
-		t.Fatal("expected error for max_difficulty > 16")
+		t.Fatal("expected error for unsupported max_difficulty")
 	}
 
 	c3 := validBase()
@@ -205,9 +118,9 @@ func TestConfigAndMiddlewareValidationBounds(t *testing.T) {
 		t.Fatal("expected error for max_difficulty < difficulty")
 	}
 
-	mw := Middleware{BaseURL: "/.cerberus", Difficulty: 17}
+	mw := Middleware{BaseURL: "/.cerberus", Difficulty: tooHigh}
 	if err := mw.Validate(); err == nil {
-		t.Fatal("expected error for middleware difficulty > 16")
+		t.Fatal("expected error for unsupported middleware difficulty")
 	}
 }
 
@@ -317,7 +230,7 @@ func TestStrictNumericParsingAndDifficultyResolution(t *testing.T) {
 	if d, ok := claimDifficulty(jwt.MapClaims{}, 4); !ok || d != 4 {
 		t.Fatalf("absent claim = (%d,%v), want (4,true)", d, ok)
 	}
-	for _, bad := range []any{"bad", 0, -1, 17, 4.5, math.NaN(), nil} {
+	for _, bad := range []any{"bad", 0, -1, core.MaxSupportedDifficulty + 1, 4.5, math.NaN(), nil} {
 		if d, ok := claimDifficulty(jwt.MapClaims{"difficulty": bad}, 4); ok {
 			t.Fatalf("malformed difficulty claim %v should be rejected, got (%d,true)", bad, d)
 		}
@@ -505,7 +418,7 @@ func TestStepUpPendingDeduplicationAndFingerprintApprovalPreservation(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	approvalID := inst.IssueApproval(1)
+	approvalID := inst.IssueApproval()
 	tok := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   chal,
 		"difficulty":  1,
@@ -611,13 +524,13 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 		"s03." + padHex,
 		"s+3." + padHex,
 		"s0." + padHex,
-		"s17." + padHex,
+		fmt.Sprintf("s%d.", core.MaxSupportedDifficulty+1) + padHex,
 		"s3.deadbeef",
 		"s3." + strings.Repeat("A", 128),
 		"s3.",
 		"x3." + padHex,
 	} {
-		if _, _, err := parseSignatureWireFormat(badSig, 4, 16); err == nil {
+		if _, _, err := parseSignatureWireFormat(badSig, 4, core.MaxSupportedDifficulty); err == nil {
 			t.Fatalf("parseSignatureWireFormat(%q) should fail", badSig)
 		}
 	}
@@ -692,7 +605,7 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 
 	// 4. Legacy v0.5.0 JWT cookie (missing "difficulty" claim) passes default route
 	// and steps up cleanly on escalated route without deleting the cookie or burning an approval.
-	approvalID := inst.IssueApproval(1)
+	approvalID := inst.IssueApproval()
 	legacyToken := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   chal,
 		"response":    resp,
@@ -741,5 +654,110 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 	}
 	if defRec.Code != http.StatusOK || defRec.Header().Get(inst.HeaderName) != "PASS" {
 		t.Fatalf("legacy cookie on default route status=%d hdr=%q want 200 PASS", defRec.Code, defRec.Header().Get(inst.HeaderName))
+	}
+}
+
+func TestEscalationAppliesOnlyToNewChallenges(t *testing.T) {
+	inst := newTestInstance(t, core.Config{Difficulty: 1, MaxDifficulty: 3, EscalateAfter: 1})
+	ep := &Endpoint{instance: inst, logger: zap.NewNop()}
+	mw := &Middleware{BaseURL: "/.cerberus", AccessPerApproval: 2, instance: inst, logger: zap.NewNop()}
+	next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) error {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	const clientIP = "198.51.100.77"
+
+	visit := func(ip string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req, _ := newCaddyTestRequest(http.MethodGet, "https://mirror.test/a.iso", ip, nil)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		if err := mw.ServeHTTP(rec, req, next); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	challenged := func(rec *httptest.ResponseRecorder, difficulty int) {
+		t.Helper()
+		if body := html.UnescapeString(rec.Body.String()); !strings.Contains(body, fmt.Sprintf(`"difficulty":%d,`, difficulty)) {
+			t.Fatalf("expected a challenge of difficulty %d, got status %d", difficulty, rec.Code)
+		}
+	}
+	solve := func(difficulty int, nonce uint32) *http.Cookie {
+		t.Helper()
+		probe, _ := newCaddyTestRequest(http.MethodGet, "https://mirror.test/a.iso", clientIP, nil)
+		chal, err := challengeFor(probe, inst, difficulty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := time.Now().Unix()
+		sig := calcSignature(chal, difficulty, nonce, ts, inst)
+		solution, response := solvePoW(t, chal, difficulty, nonce, ts, sig)
+		form := url.Values{
+			"nonce":     {strconv.FormatUint(uint64(nonce), 10)},
+			"ts":        {strconv.FormatInt(ts, 10)},
+			"signature": {sig},
+			"solution":  {strconv.FormatUint(solution, 10)},
+			"response":  {response},
+			"redir":     {"/a.iso"},
+		}
+		req, _ := newCaddyTestRequest(http.MethodPost, "https://mirror.test/answer", clientIP, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		if err := ep.ServeHTTP(rec, req, nil); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("answer status = %d, want 303", rec.Code)
+		}
+		return rec.Result().Cookies()[0]
+	}
+
+	challenged(visit(clientIP, nil), 1)
+	cookie := solve(1, 1)
+	solve(1, 2) // counts decay at once, so a single solve stays below 1
+	challenged(visit(clientIP, nil), 2)
+
+	// The route allows two requests per approval, whatever the current escalation.
+	for i := range 2 {
+		if rec := visit(clientIP, cookie); rec.Code != http.StatusOK || rec.Header().Get(inst.HeaderName) != "PASS" {
+			t.Fatalf("request %d with an earned approval was not passed", i+1)
+		}
+	}
+	challenged(visit(clientIP, cookie), 2)
+
+	for nonce := range uint32(6) {
+		solve(2, nonce+3)
+	}
+	challenged(visit(clientIP, nil), 3) // clamped by MaxDifficulty
+	challenged(visit("203.0.113.9", nil), 1)
+}
+
+func TestUnmarshalCaddyfileEscalation(t *testing.T) {
+	for value, want := range map[string]int{"100": 100, "off": -1} {
+		var app App
+		if err := app.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n escalate_after " + value + "\n}")); err != nil {
+			t.Fatal(err)
+		}
+		if app.EscalateAfter != want {
+			t.Errorf("escalate_after %s = %d, want %d", value, app.EscalateAfter, want)
+		}
+	}
+	var mw Middleware
+	if err := mw.UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n access_per_approval 2\n}")); err != nil {
+		t.Fatal(err)
+	}
+	if mw.AccessPerApproval != 2 {
+		t.Errorf("access_per_approval = %d, want 2", mw.AccessPerApproval)
+	}
+	for _, bad := range []string{"escalate_after 0", "escalate_after -5", "escalate_after soon"} {
+		if err := new(App).UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n " + bad + "\n}")); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+	if err := new(Middleware).UnmarshalCaddyfile(caddyfile.NewTestDispenser("cerberus {\n access_per_approval 0\n}")); err == nil {
+		t.Error("access_per_approval 0 should be rejected")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,31 +27,49 @@ type Endpoint struct {
 	logger   *zap.Logger
 }
 
-// checkAnswer verifies that hex-encoded 256-bit hash s has at least 2*difficulty
-// leading zero bits (big-endian), matching compute_mask_cerberus in pow/src/lib.rs
-// and computeMask in web/js/blake3.js for all difficulty in 1..MaxSupportedDifficulty.
-func checkAnswer(s string, difficulty int) bool {
-	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty {
-		return false
-	}
-	nibbles := difficulty / 2
-	remaining := difficulty % 2
-	if len(s) < nibbles+remaining {
-		return false
-	}
+// rejectedError is an answer rejection; reason is its machine-readable log value.
+type rejectedError struct{ msg, reason string }
 
-	for i := 0; i < nibbles; i++ {
-		if s[i] != '0' {
+func (e rejectedError) Error() string { return e.msg }
+
+var (
+	errWrongResponse    = rejectedError{"wrong response", "wrong_response"}
+	errResponseMismatch = rejectedError{"response mismatch", "response_mismatch"}
+)
+
+// checkAnswer reports whether s is a 64-bit hash in lowercase hex, as the answer is formatted,
+// with at least difficulty leading zero bits.
+func checkAnswer(s string, difficulty int) bool {
+	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty || len(s) != 16 {
+		return false
+	}
+	for _, ch := range s {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return false
 		}
 	}
-
-	if remaining == 0 {
-		return true
+	h, err := strconv.ParseUint(s, 16, 64)
+	if err != nil {
+		return false
 	}
+	return bits.LeadingZeros64(h) >= difficulty
+}
 
-	// Odd difficulty requires 2 additional leading zero bits in the next hex nibble (00xx -> '0'..'3').
-	return s[nibbles] >= '0' && s[nibbles] < '4'
+// verifyAnswer checks that response is the proof of work of solution for the challenge data.
+// It returns a rejectedError for a rejected answer.
+func verifyAnswer(data string, solution uint64, response string, difficulty int) error {
+	// Cheap rejection before running HashWX.
+	if !checkAnswer(response, difficulty) {
+		return errWrongResponse
+	}
+	hash, err := powHash(data, solution)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(fmt.Appendf(nil, "%016x", hash), []byte(response)) != 1 {
+		return errResponseMismatch
+	}
+	return nil
 }
 
 func normalizeRedirect(redir string) (string, error) {
@@ -130,9 +149,9 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return respondFailure(w, r, &c.Config, "solution is empty", "solution_empty", false, http.StatusBadRequest, ".")
 	}
 	solution, err := strconv.ParseUint(solutionStr, 10, 64)
-	if err != nil {
-		logDebug(e.logger, r, &c.Config, "solution is not a integer", zap.String("action", "fail"), zap.String("reason", "solution_invalid"), zap.Int("status", http.StatusBadRequest), zap.Error(err))
-		return respondFailure(w, r, &c.Config, "solution is not a integer", "solution_invalid", false, http.StatusBadRequest, ".")
+	if err != nil || solution >= 1<<core.SolutionBits {
+		logDebug(e.logger, r, &c.Config, "solution is not a valid integer", zap.String("action", "fail"), zap.String("reason", "solution_invalid"), zap.Int("status", http.StatusBadRequest), zap.Error(err))
+		return respondFailure(w, r, &c.Config, "solution is not a valid integer", "solution_invalid", false, http.StatusBadRequest, ".")
 	}
 
 	response := r.FormValue("response")
@@ -167,32 +186,20 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 		return respondFailure(w, r, &c.Config, "nonce already used", "nonce_already_used", false, http.StatusBadRequest, ".")
 	}
 
-	saltStr, err := blake3sum(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature))
-	if err != nil {
-		e.logger.Error("failed to calculate salt", requestLogFields(r, &c.Config, zap.Error(err))...)
-		return err
+	err = verifyAnswer(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature), solution, response, difficulty)
+	var rejected rejectedError
+	if errors.As(err, &rejected) {
+		clearCookie(w, c.CookieName)
+		e.logger.Error(rejected.msg, requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", rejected.reason), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Uint64("solution", solution), zap.Int("difficulty", difficulty))...)
+		return respondFailure(w, r, &c.Config, rejected.msg, rejected.reason, false, http.StatusForbidden, ".")
 	}
-
-	answer, err := blake3Prf(saltStr, solution)
 	if err != nil {
 		e.logger.Error("failed to calculate answer", requestLogFields(r, &c.Config, zap.Error(err))...)
 		return err
 	}
 
-	if !checkAnswer(response, difficulty) {
-		clearCookie(w, c.CookieName)
-		e.logger.Error("wrong response", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "wrong_response"), zap.Int("status", http.StatusForbidden), zap.String("response", response), zap.Int("difficulty", difficulty))...)
-		return respondFailure(w, r, &c.Config, "wrong response", "wrong_response", false, http.StatusForbidden, ".")
-	}
-
-	if subtle.ConstantTimeCompare([]byte(answer), []byte(response)) != 1 {
-		clearCookie(w, c.CookieName)
-		e.logger.Error("response mismatch", requestLogFields(r, &c.Config, zap.String("action", "fail"), zap.String("reason", "response_mismatch"), zap.Int("status", http.StatusForbidden), zap.String("expected", answer), zap.String("actual", response))...)
-		return respondFailure(w, r, &c.Config, "response mismatch", "response_mismatch", false, http.StatusForbidden, ".")
-	}
-
 	// Now we know the user passed the challenge, we issue an approval and sign the result.
-	approvalID := c.IssueApproval(c.AccessPerApproval)
+	approvalID := c.IssueApproval()
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
 		"challenge":   challenge,
 		"difficulty":  difficulty,
@@ -223,6 +230,7 @@ func (e *Endpoint) answerHandle(w http.ResponseWriter, r *http.Request) error {
 	if ipBlockRaw != nil {
 		ipBlock := ipBlockRaw.(ipblock.IPBlock)
 		c.DecPending(ipBlock)
+		c.AddSolve(ipBlock)
 	}
 
 	normalizedRedir, err := normalizeRedirect(redir)

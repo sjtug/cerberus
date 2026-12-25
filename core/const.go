@@ -8,5 +8,5 @@ const (
 	VarReqID   = "cerberus-request-id"
 	VarReason  = "cerberus-reason"
 	Version    = "v0.6.0"
-	NonceTTL   = 2 * time.Minute
+	NonceTTL   = 5 * time.Minute
 )

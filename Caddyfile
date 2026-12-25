@@ -5,8 +5,12 @@
 
 	# Global configuration for cerberus.
 	cerberus {
-		# Challenge difficulty (number of leading zeroes in the hash).
-		difficulty 14
+		# Challenge difficulty: leading zero bits of the HashWX output (expected work is 2^difficulty hashes).
+		difficulty 18
+		# Upper bound for per-route difficulty, difficulty_var and escalate_after.
+		# max_difficulty 20
+		# Raise the difficulty of new challenges for an IP block once it has solved this many recently, and again for each doubling.
+		# escalate_after 2048
 		# When set to true, the handler will drop the connection instead of returning a 403 if the IP is blocked.
 		# drop
 		# Ed25519 signing key file path. If not provided, a new key will be generated.
@@ -57,6 +61,8 @@ localhost {
 	cerberus @cerberus {
 		# The base URL for the challenge. It must be the same as the deployed endpoint route.
 		base_url "/.cerberus"
+		# Override the global access_per_approval on this route.
+		# access_per_approval 8
 	}
 
 	@except_cerberus_endpoint {
