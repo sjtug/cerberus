@@ -1,8 +1,8 @@
 {
 	auto_https disable_redirects
 	cerberus {
-		difficulty 12
-		max_difficulty 14
+		difficulty 18
+		max_difficulty 20
 		max_pending 128
 		access_per_approval 8
 		block_ttl "24h"
@@ -31,7 +31,7 @@ https://localhost:9693 {
 
 	cerberus @cerberus_soft {
 		base_url "/.cerberus"
-		difficulty 8
+		difficulty 14
 	}
 
 	@cerberus_var {
@@ -39,11 +39,11 @@ https://localhost:9693 {
 		header User-Agent *Mozilla*
 	}
 
-	vars @cerberus_var challenge_difficulty 10
+	vars @cerberus_var challenge_difficulty 16
 
 	cerberus @cerberus_var {
 		base_url "/.cerberus"
-		difficulty 8
+		difficulty 14
 		difficulty_var challenge_difficulty
 	}
 
