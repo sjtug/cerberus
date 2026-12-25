@@ -1,14 +1,13 @@
-// Pure JavaScript implementation of BLAKE3 compression (single-chunk, truncated to 8 words)
-// Ported from pow/src/blake3.rs
+// Pure JavaScript BLAKE3 for inputs of at most one chunk (1024 bytes).
 
-export const IV = [
+const IV = [
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-export const FLAG_CHUNK_START = 0x01;
-export const FLAG_CHUNK_END = 0x02;
-export const FLAG_ROOT = 0x08;
+const FLAG_CHUNK_START = 0x01;
+const FLAG_CHUNK_END = 0x02;
+const FLAG_ROOT = 0x08;
 
 const PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
@@ -59,19 +58,16 @@ function roundFixed(state, m, round) {
  * Truncated BLAKE3 compression function (returns first 8 words).
  * @param {number[]} chainingValue - 8 u32 words
  * @param {number[]} blockWords - 16 u32 words
- * @param {number} counter - 64-bit counter (as Number, only low 32 bits used here)
  * @param {number} blockLen - block length in bytes
  * @param {number} flags - BLAKE3 flags
  * @returns {number[]} 8 u32 words
  */
-export function compress8(chainingValue, blockWords, counter, blockLen, flags) {
-  const counterLow = counter | 0;
-  const counterHigh = 0; // counter fits in 32 bits for our use case
+function compress8(chainingValue, blockWords, blockLen, flags) {
   const state = [
     chainingValue[0], chainingValue[1], chainingValue[2], chainingValue[3],
     chainingValue[4], chainingValue[5], chainingValue[6], chainingValue[7],
     IV[0], IV[1], IV[2], IV[3],
-    counterLow, counterHigh, blockLen, flags,
+    0, 0, blockLen, flags,
   ];
 
   for (let i = 0; i < 7; i++) {
@@ -111,7 +107,7 @@ export function blake3Hash(data) {
     if (blockIdx === 0) flags |= FLAG_CHUNK_START;
     if (blockIdx === numBlocks - 1) flags |= FLAG_CHUNK_END | FLAG_ROOT;
 
-    chainingValue = compress8(chainingValue, block, 0, thisBlockLen, flags);
+    chainingValue = compress8(chainingValue, block, thisBlockLen, flags);
   }
 
   // Convert u32 words to bytes (LE)
@@ -123,44 +119,4 @@ export function blake3Hash(data) {
     out[i * 4 + 3] = (chainingValue[i] >>> 24) & 0xff;
   }
   return out;
-}
-
-/**
- * Encode u32[8] hash to hex string (LE byte order, matching Rust encode_hex_le).
- * @param {number[]} hash - 8 u32 words
- * @returns {string}
- */
-export function encodeHexLE(hash) {
-  const hex = '0123456789abcdef';
-  let out = '';
-  for (let w = 0; w < 8; w++) {
-    for (let i = 0; i < 4; i++) {
-      const b = (hash[w] >>> (i * 8)) & 0xff;
-      out += hex[b >> 4];
-      out += hex[b & 0xf];
-    }
-  }
-  return out;
-}
-
-/**
- * Compute the difficulty mask (matching Rust compute_mask_cerberus).
- * @param {number} difficulty
- * @returns {number}
- */
-export function computeMask(difficulty) {
-  if (difficulty === 16) return ~0;
-  // !(!0u32 >> (difficulty * 2)).swap_bytes()
-  const shifted = (~0 >>> (difficulty * 2)) | 0;
-  const swapped = byteSwap32(shifted);
-  return (~swapped) | 0;
-}
-
-function byteSwap32(v) {
-  return (
-    ((v & 0xff) << 24) |
-    (((v >>> 8) & 0xff) << 16) |
-    (((v >>> 16) & 0xff) << 8) |
-    ((v >>> 24) & 0xff)
-  ) | 0;
 }

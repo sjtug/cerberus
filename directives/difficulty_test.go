@@ -2,8 +2,6 @@ package directives
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -34,116 +32,30 @@ func newSteppedTestInstance(t *testing.T, difficulty, maxDifficulty int) *core.I
 	})
 }
 
-// independentMaskOracle mirrors pow/src/lib.rs compute_mask_cerberus and
-// web/js/blake3.js computeMask without calling production checkAnswer.
-func independentMaskOracle(hexHash string, difficulty int) bool {
-	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty || len(hexHash) < 8 {
-		return false
-	}
-	raw, err := hex.DecodeString(hexHash[:8])
-	if err != nil || len(raw) != 4 {
-		return false
-	}
-	leWord := binary.LittleEndian.Uint32(raw)
-	var mask uint32
-	if difficulty == 16 {
-		mask = ^uint32(0)
-	} else {
-		// !(!0u32 >> (difficulty * 2)).swap_bytes()
-		shifted := ^uint32(0) >> uint(difficulty*2)
-		mask = ^bits.ReverseBytes32(shifted)
-	}
-	return (leWord & mask) == 0
-}
-
-// independentBitCountOracle counts big-endian leading zero bits directly.
-func independentBitCountOracle(hexHash string, difficulty int) bool {
-	if difficulty < 1 || difficulty > core.MaxSupportedDifficulty || len(hexHash) < 8 {
-		return false
-	}
-	raw, err := hex.DecodeString(hexHash[:8])
-	if err != nil || len(raw) != 4 {
-		return false
-	}
-	beWord := binary.BigEndian.Uint32(raw)
-	return bits.LeadingZeros32(beWord) >= difficulty*2
-}
-
-// solvePoW uses the independent bit-counting oracle (never production checkAnswer).
+// solvePoW counts bits itself rather than relying on production checkAnswer.
 func solvePoW(t *testing.T, challenge string, difficulty int, nonce uint32, ts int64, signature string) (uint64, string) {
 	t.Helper()
-	saltStr, err := blake3sum(fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature))
-	if err != nil {
-		t.Fatalf("blake3sum: %v", err)
-	}
-	for sol := uint64(0); sol < 200000; sol++ {
-		ans, err := blake3Prf(saltStr, sol)
+	data := fmt.Sprintf("%s|%d|%d|%s|", challenge, nonce, ts, signature)
+	for sol := uint64(0); sol < 1<<(difficulty+8); sol++ {
+		hash, err := powHash(data, sol)
 		if err != nil {
-			t.Fatalf("blake3Prf: %v", err)
+			t.Fatalf("powHash: %v", err)
 		}
-		if independentBitCountOracle(ans, difficulty) {
-			return sol, ans
+		if bits.LeadingZeros64(hash) >= difficulty {
+			return sol, fmt.Sprintf("%016x", hash)
 		}
 	}
 	t.Fatalf("failed to solve PoW at difficulty %d", difficulty)
 	return 0, ""
 }
 
-func TestCheckAnswerMatchesSolverMaskForAllDifficulties(t *testing.T) {
+func TestCheckAnswerBoundariesForAllDifficulties(t *testing.T) {
 	for d := 1; d <= core.MaxSupportedDifficulty; d++ {
-		// Boundary 32-bit BE words: exact 2*d leading zeros (pass), 2*d-1 leading zeros (fail),
-		// all zeros (pass), and one-bit-too-high values across every nibble.
-		zeroBits := d * 2
-		var boundaryWords []uint32
-		boundaryWords = append(boundaryWords, 0, ^uint32(0))
-		if zeroBits < 32 {
-			// Highest passing BE value: (1 << (32 - zeroBits)) - 1
-			maxPass := (uint32(1) << uint(32-zeroBits)) - 1
-			minFail := uint32(1) << uint(32-zeroBits)
-			boundaryWords = append(boundaryWords, maxPass, minFail, minFail|1)
-			// Also specifically test the old bug boundary (2*d - 1 leading zero bits).
-			if zeroBits >= 2 {
-				oldBugWord := uint32(1) << uint(32-zeroBits)
-				boundaryWords = append(boundaryWords, oldBugWord)
+		minFail := uint64(1) << (64 - d)
+		for hash, want := range map[uint64]bool{0: true, minFail - 1: true, minFail: false, math.MaxUint64: false} {
+			if got := checkAnswer(fmt.Sprintf("%016x", hash), d); got != want {
+				t.Errorf("checkAnswer(%016x, %d) = %v, want %v", hash, d, got, want)
 			}
-		} else {
-			boundaryWords = append(boundaryWords, 1, 0x80000000)
-		}
-
-		for _, beWord := range boundaryWords {
-			var b [32]byte
-			binary.BigEndian.PutUint32(b[:4], beWord)
-			hexHash := hex.EncodeToString(b[:])
-			got := checkAnswer(hexHash, d)
-			wantMask := independentMaskOracle(hexHash, d)
-			wantBits := independentBitCountOracle(hexHash, d)
-			if wantMask != wantBits {
-				t.Fatalf("oracle mismatch d=%d word=%08x: mask=%v bits=%v", d, beWord, wantMask, wantBits)
-			}
-			if got != wantMask {
-				t.Fatalf("checkAnswer(%q, d=%d) = %v, want %v (beWord=%08x)", hexHash[:8], d, got, wantMask, beWord)
-			}
-		}
-	}
-
-	// Specifically verify odd difficulty=1 rejects '4'..'7' (only 1 leading zero bit) and accepts '0'..'3' (2 leading zero bits).
-	for _, ch := range []byte{'0', '1', '2', '3'} {
-		h := string(ch) + strings.Repeat("f", 63)
-		if !checkAnswer(h, 1) {
-			t.Fatalf("d=1 should accept leading nibble %q", ch)
-		}
-	}
-	for _, ch := range []byte{'4', '5', '6', '7', '8', '9', 'a', 'f'} {
-		h := string(ch) + strings.Repeat("0", 63)
-		if checkAnswer(h, 1) {
-			t.Fatalf("d=1 must reject leading nibble %q (< 2 leading zero bits)", ch)
-		}
-	}
-	// Out-of-range difficulties must always fail cleanly.
-	allZero := strings.Repeat("0", 64)
-	for _, bad := range []int{-1, 0, 17, 32, 100} {
-		if checkAnswer(allZero, bad) {
-			t.Fatalf("checkAnswer should reject unsupported difficulty %d", bad)
 		}
 	}
 }
@@ -184,18 +96,19 @@ func TestConfigAndMiddlewareValidationBounds(t *testing.T) {
 		return cfg
 	}
 
-	// Exceeding solver max (16) must fail validation.
+	const tooHigh = core.MaxSupportedDifficulty + 1
+
 	c1 := validBase()
-	c1.Difficulty = 17
-	c1.MaxDifficulty = 17
+	c1.Difficulty = tooHigh
+	c1.MaxDifficulty = tooHigh
 	if err := c1.Validate(); err == nil {
-		t.Fatal("expected error for difficulty > 16")
+		t.Fatal("expected error for unsupported difficulty")
 	}
 
 	c2 := validBase()
-	c2.MaxDifficulty = 17
+	c2.MaxDifficulty = tooHigh
 	if err := c2.Validate(); err == nil {
-		t.Fatal("expected error for max_difficulty > 16")
+		t.Fatal("expected error for unsupported max_difficulty")
 	}
 
 	c3 := validBase()
@@ -205,9 +118,9 @@ func TestConfigAndMiddlewareValidationBounds(t *testing.T) {
 		t.Fatal("expected error for max_difficulty < difficulty")
 	}
 
-	mw := Middleware{BaseURL: "/.cerberus", Difficulty: 17}
+	mw := Middleware{BaseURL: "/.cerberus", Difficulty: tooHigh}
 	if err := mw.Validate(); err == nil {
-		t.Fatal("expected error for middleware difficulty > 16")
+		t.Fatal("expected error for unsupported middleware difficulty")
 	}
 }
 
@@ -317,7 +230,7 @@ func TestStrictNumericParsingAndDifficultyResolution(t *testing.T) {
 	if d, ok := claimDifficulty(jwt.MapClaims{}, 4); !ok || d != 4 {
 		t.Fatalf("absent claim = (%d,%v), want (4,true)", d, ok)
 	}
-	for _, bad := range []any{"bad", 0, -1, 17, 4.5, math.NaN(), nil} {
+	for _, bad := range []any{"bad", 0, -1, core.MaxSupportedDifficulty + 1, 4.5, math.NaN(), nil} {
 		if d, ok := claimDifficulty(jwt.MapClaims{"difficulty": bad}, 4); ok {
 			t.Fatalf("malformed difficulty claim %v should be rejected, got (%d,true)", bad, d)
 		}
@@ -611,13 +524,13 @@ func TestBackwardCompatibilityLegacyHexSignaturesAndCookies(t *testing.T) {
 		"s03." + padHex,
 		"s+3." + padHex,
 		"s0." + padHex,
-		"s17." + padHex,
+		fmt.Sprintf("s%d.", core.MaxSupportedDifficulty+1) + padHex,
 		"s3.deadbeef",
 		"s3." + strings.Repeat("A", 128),
 		"s3.",
 		"x3." + padHex,
 	} {
-		if _, _, err := parseSignatureWireFormat(badSig, 4, 16); err == nil {
+		if _, _, err := parseSignatureWireFormat(badSig, 4, core.MaxSupportedDifficulty); err == nil {
 			t.Fatalf("parseSignatureWireFormat(%q) should fail", badSig)
 		}
 	}

@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Cerberus is a Caddy plugin that protects open source infrastructure using sha256 PoW challenges. It's designed as an aggressive last-line defense against abusive traffic, diverging from Anubis by requiring frequent challenge solving.
+Cerberus is a Caddy plugin that protects open source infrastructure using HashWX PoW challenges. It's designed as an aggressive last-line defense against abusive traffic, diverging from Anubis by requiring frequent challenge solving.
 
 ## Development Commands
 
 ### Code Generation
-Before developing, generate necessary Go files:
+Before developing, generate necessary Go files (`go test` also needs `devenv tasks run wasm:build` for the embedded `hashwx.wasm`):
 ```bash
 devenv tasks run go:codegen
 ```
@@ -65,15 +65,18 @@ devenv tasks run go:lint
   - `ipblock/`: IP prefix block handling for subnet-based blocking
   - `expiremap/`: TTL-based map implementation for nonce tracking
   - `randpool/`: Random number generation pool
+  - `hashwx/`: Server-side HashWX verifier running the embedded `hashwx.wasm` in wazero (no cgo)
 - **web/**: Frontend assets (templates, JS, CSS) embedded via go:embed
   - `index.templ`: Go templ templates for server-side HTML generation
   - `js/main.mjs`: Core frontend logic for PoW solving, UI updates, and form submission
-  - `js/pow.mjs`: WebAssembly loader for blake3 PoW computation
-  - `js/pow.worker.js`: Web Worker for non-blocking PoW computation
+  - `js/pow.mjs`: Starts PoW workers, falling back to the pure JS worker when WebAssembly is unavailable
+  - `js/pow.search.js`: Solution search loop shared by both workers
+  - `js/pow.worker.js`: Web Worker running HashWX in WebAssembly, compiling one module per seed
+  - `js/pow.js.worker.js`: Fallback Web Worker running the wasm2js build of HashWX
   - `js/assets.mjs`: Ensures all images are included in Vite manifest
   - `tests/`: Playwright e2e tests for UI and auth flow
-  - `vite.config.mjs`: Builds and bundles frontend assets with manifest
-- **pow/**: Rust WASM module for blake3 PoW computation
+  - `vite.config.mjs`: Builds and bundles frontend assets with manifest, converting the PNGs in `img/` to resized WebP
+- **nix/hashwx.nix**: Builds `hashwx.wasm` with Emscripten and its wasm2js fallback, installed into `internal/hashwx/dist` by the `wasm:build` task
 
 ### Key Design Patterns
 
@@ -107,7 +110,7 @@ To release: Update `core/const.go` version → Run "Build and Update Dist Branch
 
 Uses devenv.nix with:
 - Go (with templ for HTML templating)
-- Rust toolchain (for WASM compilation)
+- Emscripten (via Nix, for building HashWX to WASM)
 - pnpm (for frontend builds)
 - xcaddy (for building Caddy with plugin)
 - playwright (for e2e tests)

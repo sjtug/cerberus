@@ -47,7 +47,7 @@ type stepUpKey struct {
 func hashStepUpKey(k stepUpKey) uint32 {
 	var buf [20]byte
 	copy(buf[:16], k.approvalID[:])
-	binary.BigEndian.PutUint32(buf[16:], uint32(k.difficulty)) // #nosec G115 -- difficulty is bounded to 1..16
+	binary.BigEndian.PutUint32(buf[16:], uint32(k.difficulty)) // #nosec G115 -- difficulty is bounded by MaxSupportedDifficulty
 	hash := xxh3.Hash(buf[:])
 	return uint32(hash & 0xffffffff)
 }
